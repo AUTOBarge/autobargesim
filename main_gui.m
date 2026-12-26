@@ -15,7 +15,7 @@ function main_gui()
     imshow(logo, 'Parent', axesHandle);
     %% Shape Files Section
     uicontrol('Style', 'text', 'Position', [50, 520, 400, 20], 'String', 'Select the map area:', 'HorizontalAlignment', 'left');
-    areaPopup = uicontrol('Style', 'popupmenu', 'String', {'Albert canal', 'Gent area', 'Specify directory with shape files ...'}, 'Position', [50, 500, 400, 25]);
+    areaPopup = uicontrol('Style', 'popupmenu', 'String', {'Albert canal', 'Gent area', 'Port of Rotterdam', 'Specify directory with shape files ...'}, 'Position', [50, 500, 400, 25]);
     %% Start and End Points Section
     %bgPoints = uipanel('Title', 'Own Vessel Start and End Points', 'FontSize', 8,'Position', [0.1 0.59 0.8 0.07]);
     uicontrol('Style', 'text', 'Position', [50, 475, 400, 20], 'String', 'Own Vessel Start and End Points', 'HorizontalAlignment', 'left');
@@ -121,6 +121,7 @@ function main_gui()
     uicontrol(bgTargetVessel, 'Style', 'radiobutton', 'String', 'Yes', 'Position', [10 10 50 15]);
     rbNo=uicontrol(bgTargetVessel, 'Style', 'radiobutton', 'String', 'No', 'Position', [100 10 50 15]);
     bgTargetVessel.SelectedObject = rbNo;
+    shareRoutesBox = uicontrol(bgTargetVessel, 'Style', 'checkbox', 'String', 'Ships share their planned routes', 'Tooltip', 'Off: each ship predicts the route of the other', 'Position', [170 10 220 15], 'Value', 1, 'Visible', 'off');
 
     %% Target Vessel Start and End Points
     bgPointstext=uicontrol('Style', 'text', 'Position', [50, 90, 400, 20], 'String', 'Target Vessel Start and End Points', 'HorizontalAlignment', 'left', 'Visible', 'off');
@@ -134,9 +135,11 @@ function main_gui()
         if strcmp(selectedOption, 'Yes')
             set(bgPoints2, 'Visible', 'on');
             set(bgPointstext, 'Visible', 'on');
+            set(shareRoutesBox, 'Visible', 'on');
         else
             set(bgPoints2, 'Visible', 'off');
             set(bgPointstext, 'Visible', 'off');
+            set(shareRoutesBox, 'Visible', 'off');
         end
     end
 
@@ -155,24 +158,32 @@ function main_gui()
         % Get Pass Angle Threshold from slider
         passAngleThreshold = get(passAngleSlider, 'Value');
         % Determine shape file directory and default points
+            ship_gap = 5; % minimum hull-to-hull gap between ships (m)
             switch areaChoice
                 case 1
                     shapeFileDirectory = fullfile(pwd, 'maps', 'demo', '.shp', 'Albert canal');
                     defaultStart = [4.72662, 51.1819];  % Default values for Albert canal
                     defaultEnd = [4.84824, 51.1625];
-                    defaultStart2 = [4.74202, 51.18]; 
+                    defaultStart2 = [4.74202, 51.18];
                     defaultEnd2 = [4.72593, 51.182];
                 case 2
                     shapeFileDirectory = fullfile(pwd, 'maps', 'demo', '.shp', 'Gent area');
                     defaultStart = [3.65876, 51.066];  % Default values for Gent area
                     defaultEnd = [3.70328, 51.0254];
-                    defaultStart2 = [3.67599, 51.0502]; 
+                    defaultStart2 = [3.67599, 51.0502];
                     defaultEnd2 = [3.65813, 51.0679];
+                case 3
+                    shapeFileDirectory = fullfile(pwd, 'maps', 'demo', '.shp', 'Port of Rotterdam'); % Nieuwe Waterweg corridor
+                    defaultStart = [4.42795, 51.89630];
+                    defaultEnd = [4.45865, 51.89890];
+                    ship_gap = 20;
+                    defaultStart2 = [4.45124, 51.89966];
+                    defaultEnd2 = [4.43725, 51.89610];
                 otherwise
                     shapeFileDirectory = uigetdir(pwd, 'Select the directory containing shape files');
                     defaultStart = [];  % No defaults for custom files
                     defaultEnd = [];
-                    defaultStart2 = []; 
+                    defaultStart2 = [];
                     defaultEnd2 = [];
             end
          % Collect controller parameters if custom is selected
@@ -217,9 +228,19 @@ function main_gui()
         desirename = ["depare", "bridge", "wtwaxs", "lndare"];
         warning('off', 'MATLAB:polyshape:repairedBySimplify');
         mapFig = figure(); %New figure for the map
-        process = maps.processor(desirename, shapeFileDirectory);
-        process.plot();
-        
+        simBbox = [];
+        if ~isempty(defaultStart) && ~isempty(defaultEnd)
+            allPts = [defaultStart; defaultEnd];
+            if ~isempty(defaultStart2), allPts = [allPts; defaultStart2]; end
+            if ~isempty(defaultEnd2), allPts = [allPts; defaultEnd2]; end
+            ptMin = min(allPts, [], 1);
+            ptMax = max(allPts, [], 1);
+            buf = max(max(ptMax - ptMin), 0.03);
+            simBbox = [ptMin(1)-buf, ptMin(2)-buf; ptMax(1)+buf, ptMax(2)+buf];
+        end
+        pgon_memory = maps.load_region(desirename, shapeFileDirectory, simBbox);
+        maps.plot_region(pgon_memory);
+
         % Determine start and end points
         if strcmpi(useDefaultPoints, 'Use default points')
             if isempty(defaultStart) || isempty(defaultEnd)|| isempty(defaultStart2)|| isempty(defaultEnd2)
@@ -241,12 +262,21 @@ function main_gui()
             startPoint = [start_long, start_lat];
             endPoint = [end_long, end_lat];
         end
-        
+
+        % Warn if start/end points are far apart
+        dLat = deg2rad(endPoint(2) - startPoint(2));
+        dLon = deg2rad(endPoint(1) - startPoint(1));
+        a = sin(dLat/2)^2 + cos(deg2rad(startPoint(2)))*cos(deg2rad(endPoint(2)))*sin(dLon/2)^2;
+        dist_km = 6371 * 2 * atan2(sqrt(a), sqrt(1-a));
+        if dist_km > 5
+            uiwait(warndlg(sprintf('Start and end points are %.1f km apart. The simulation may take a longer time.', dist_km), 'Long Route'));
+        end
+
         %% Vessel 1
         vessel1 = [];
 
-        % Create a 'plan' class object and provide it the start and end points, plot the path
-        plan = maps.planner(process.pgon_memory);
+        % Create planner and plan the path
+        plan = maps.planner(pgon_memory);
         plan = plan.plan_path([startPoint(1), startPoint(2)], [endPoint(1), endPoint(2)]);
         plan.plot_path(2);
         
@@ -310,7 +340,7 @@ function main_gui()
             vessel1.control.model = controlClass(Flag_cont,pid_params);
         elseif controllerType == 3 % MPC
             Flag_cont = 2; 
-            mpc_params = struct('Ts', 0.2, 'N', param1, 'headingGain', param2, 'rudderGain', param3, 'max_iter', 100, 'deltaMAX', 34, 'K_dash', K_dash, 'T_dash', T_dash, 'L', L);
+            mpc_params = struct('Ts', 0.2, 'N', param1, 'headingGain', param2, 'rudderGain', param3, 'max_iter', 100, 'deltaMAX', 34, 'K_dash', K_dash, 'T_dash', T_dash, 'L', L, 'w_r', 1e4); % w_r: yaw-rate damping (heading-form cost)
             vessel1.control.model=controlClass(Flag_cont,mpc_params);
             vessel1.control.param.mpc_nlp = vessel1.control.model.init_mpc();
             vessel1.control.param.args = vessel1.control.model.constraintcreator();
@@ -318,9 +348,14 @@ function main_gui()
         end
         
         if strcmpi(add_ts_vessel, 'Yes')
+            share_routes = get(shareRoutesBox, 'Value');
+            fairway = pgon_memory(strcmp({pgon_memory.name}, 'wtwaxs')).lines;
             % Initialize collision avoidance
-            vessel1.colav.alg = sbmpc(10, colav_dt);
+            vessel1.colav.alg = sbmpc(45, colav_dt, 'U_ca_', 1, 'D_SAFE_', ship_gap); % course-only at fixed rpm
             vessel1.colav.alg = vessel1.colav.alg.set_depare_polyshape(plan.depare_polyshape, lat0, lon0);
+            vessel1.colav.alg = vessel1.colav.alg.set_fairway(fairway, lat0, lon0);
+            vessel1.wp.pos = vessel1.colav.alg.starboard_route(vessel1.wp.pos);
+            vessel1.guidance.lead = 45; vessel1.guidance.K_p = 1/100; % turn early and hold the shifted route closely
             vessel1.colav.param = [1; 0]; % chi_m, U_m
         end
         
@@ -349,7 +384,7 @@ if strcmpi(add_ts_vessel, 'Yes')
     end
    
     % Create a 'plan' class object and provide it the start and end points, plot the path
-    plan = maps.planner(process.pgon_memory);
+    plan = maps.planner(pgon_memory);
     plan = plan.plan_path([startPoint(1), startPoint(2)], [endPoint(1), endPoint(2)]);
     plan.plot_path(2);
     
@@ -400,7 +435,7 @@ if strcmpi(add_ts_vessel, 'Yes')
     vessel2.err.xtetot = 0;
     vessel2.err.psi_er_tot = 0;
     if Flag_cont == 2
-        mpc_params = struct('Ts', 0.2, 'N', param1, 'headingGain', param2, 'rudderGain', param3, 'max_iter', 200, 'deltaMAX', 34, 'K_dash', K_dash, 'T_dash', T_dash, 'L', L);
+        mpc_params = struct('Ts', 0.2, 'N', param1, 'headingGain', param2, 'rudderGain', param3, 'max_iter', 200, 'deltaMAX', 34, 'K_dash', K_dash, 'T_dash', T_dash, 'L', L, 'w_r', 1e4); % w_r: yaw-rate damping (heading-form cost)
         vessel2.control.model=controlClass(Flag_cont,mpc_params);
         vessel2.control.param.mpc_nlp = vessel2.control.model.init_mpc();
         vessel2.control.param.args = vessel2.control.model.constraintcreator();
@@ -411,8 +446,15 @@ if strcmpi(add_ts_vessel, 'Yes')
     end
 
     % Initialize colision avoidance
-    vessel2.colav.alg = sbmpc(10, colav_dt);
+    vessel2.colav.alg = sbmpc(45, colav_dt, 'U_ca_', 1, 'D_SAFE_', ship_gap); % course-only at fixed rpm
     vessel2.colav.alg = vessel2.colav.alg.set_depare_polyshape(plan.depare_polyshape, lat0, lon0);
+    vessel2.colav.alg = vessel2.colav.alg.set_fairway(fairway, lat0, lon0);
+    vessel2.wp.pos = vessel2.colav.alg.starboard_route(vessel2.wp.pos);
+    vessel2.guidance.lead = 45; vessel2.guidance.K_p = 1/100; % turn early and hold the shifted route closely
+    if share_routes
+        vessel1.colav.alg.ts_routes = {vessel2.wp.pos};
+        vessel2.colav.alg.ts_routes = {vessel1.wp.pos};
+    end
     vessel2.colav.param = [1; 0]; % chi_m, U_m
 end
 

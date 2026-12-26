@@ -20,9 +20,11 @@ function [os, xout_row, pout_row, stop_now] = stepVessel(os, ts_sensor_states, i
         else
             effective_stride = os.colav.alg.update_stride;
         end
-        if mod(i, effective_stride) == 1
+        if mod(i - 1, effective_stride) == 0
+            % SBMPC predicts at the current speed: the low-level controllers run fixed rpm.
+            U_now = hypot(os.model.sensor_state(1), os.model.sensor_state(2));
             [chi, U, os.colav.param(1), os.colav.param(2)] = os.colav.alg.run_sbmpc(os.model.sensor_state', ...
-                chi_los, U_los, os.colav.param(1), os.colav.param(2), ts_sensor_states);
+                chi_los, U_now, os.colav.param(1), os.colav.param(2), ts_sensor_states, os.wp.pos, os.guidance, os.control.output(2));
         else
             chi = utils.wrap_angle_to_pmpi(chi_los + os.colav.param(1));
             U = U_los * os.colav.param(2);

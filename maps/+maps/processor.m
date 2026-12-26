@@ -35,14 +35,10 @@ classdef processor
                 obj.desirename = desirename;
                 obj.folder = folder;
                 obj.files = dir(fullfile(folder, '*.shp'));
-                
-                % check mat file
+
                 matFilePath = fullfile(folder, 'processed_data.mat');
                 if isfile(matFilePath)
-                    % load
                     loadedData = load(matFilePath);
-                    
-                    % consistency
                     matFileNames = {loadedData.files.name};
                     currentFileNames = {obj.files.name};
                     if isequal(sort(matFileNames), sort(currentFileNames)) && ...
@@ -59,7 +55,6 @@ classdef processor
                     end
                 else
                     obj.pgon_memory = obj.set(desirename, obj.files, folder);
-                 
                     files = obj.files;
                     pgon_memory = obj.pgon_memory;
                     save(matFilePath, 'pgon_memory', 'files', 'folder', 'desirename');
@@ -97,39 +92,22 @@ classdef processor
         end
 
         methods (Access = private, Static)
-            function result = shape_multi(desirename, files, folder, desirename_char)
-                  categories = struct('name', {}, 'shpFiles', {});  % Create an empty structure array to store the categories
-                for i = 1:length(files)
-                    filename = files(i).name;  % Get the file name
-                    [~, name, ~] = fileparts(filename);  % Extract the file name (without extension)
-                    
-                    % Check if the file name contains 'desirename'
-                    for ii= 1:length(desirename)    
-                        if contains(name, desirename(ii))
-                            category = char(desirename(ii));
-                    filePath = fullfile(folder, filename);  % Construct the full file path        
-                    % Check if the category structure already exists
-                    idx = find(strcmp({categories.name}, category));
-                    if isempty(idx)  % If the category doesn't exist, add a new structure
-                        idx = numel(categories) + 1;
-                        categories(idx).name = category;
-                        categories(idx).shpFiles = {filePath};
-                    else  % If the category already exists, add the file path to the corresponding structure
-                        categories(idx).shpFiles = [categories(idx).shpFiles, {filePath}];
-                    end
-                        else
-                        continue;  % Skip the file if it doesn't match the desired categories
-                        end
-                    end
-                end
-                    for  uu = 1:length(categories)
-                            if strcmp( categories(uu).name,char(desirename_char) )
-                                A = categories(uu).shpFiles;
-                                result = maps.processor.shapecompute_multi(A, categories(uu).name);
-                            else
-                                continue
-                            end
-                    end
+            function result = shape_multi(~, files, folder, desirename_char)
+                  result = struct('points', [], 'lines', [], 'polygons', polyshape(), 'info', []);
+                  if isempty(files)
+                      return
+                  end
+                  target = char(desirename_char);
+                  matchedFiles = {};
+                  for i = 1:length(files)
+                      [~, name, ~] = fileparts(files(i).name);
+                      if contains(name, target)
+                          matchedFiles{end+1} = fullfile(folder, files(i).name); 
+                      end
+                  end
+                  if ~isempty(matchedFiles)
+                      result = maps.processor.shapecompute_multi(matchedFiles, target);
+                  end
         end
 
         function memory = shapecompute_multi(A, categoryName)
@@ -137,129 +115,143 @@ classdef processor
             memory.lines = [];
             memory.polygons = polyshape();
             memory.info = [];
-            
+            all_X = {};
+            all_Y = {};
+            isDepare = strcmp(categoryName, 'depare');
+            isWtwaxs = strcmp(categoryName, 'wtwaxs');
+            infoCells = {};
+            infoIdx = 0;
+
             for i = 1:length(A)
                 mapdata = shaperead(char(A(1, i)));
-                [n_mapdata, ~] = size(mapdata);
+                n_mapdata = length(mapdata);
                 if n_mapdata == 0
                     continue
                 end
 
-                if strcmp(mapdata(1).Geometry, 'Point')
-                    num_lines = length(mapdata);
-                    X = cell(1, num_lines);
-                    Y = cell(1, num_lines);                  
-                    for nn = 1:num_lines
+                geomType = mapdata(1).Geometry;
+
+                if strcmp(geomType, 'Point')
+                    X = cell(1, n_mapdata);
+                    Y = cell(1, n_mapdata);
+                    for nn = 1:n_mapdata
                         X{nn} = mapdata(nn).X;
                         Y{nn} = mapdata(nn).Y;
-                    end 
-                    memory.points = [memory.points, [cell2mat(X); cell2mat(Y)]]; 
-                end
-
-                if strcmp(mapdata(1).Geometry, 'Line')
-                    num_lines = length(mapdata);
-                    X = cell(1, num_lines);
-                    Y = cell(1, num_lines);                  
-                    for nn = 1:num_lines
+                    end
+                    memory.points = [memory.points, [cell2mat(X); cell2mat(Y)]];
+                elseif strcmp(geomType, 'Line')
+                    X = cell(1, n_mapdata);
+                    Y = cell(1, n_mapdata);
+                    for nn = 1:n_mapdata
                         X{nn} = mapdata(nn).X;
                         Y{nn} = mapdata(nn).Y;
-                            if strcmp(categoryName, 'wtwaxs')
-                                fullSourceFile = char(A(1, i));
-                                pattern = '(?<=output_)(\w+)(?=_wtwaxs)';
-                                sourceFile = regexp(fullSourceFile, pattern, 'match', 'once');
-                                memory.info = [memory.info, struct('X', mapdata(nn).X, 'Y', mapdata(nn).Y, 'sourceFile', sourceFile)];
-                            end
-                     end
-
-                    memory.lines = [memory.lines, [cell2mat(X); cell2mat(Y)]]; 
-                end
-
-                if strcmp(mapdata(1).Geometry, 'Polygon')
-                    warning('off', 'MATLAB:polyshape:repairedBySimplify');
-                    for i1 = 1:n_mapdata
-                        pgon_x = polyshape(mapdata(i1).X, mapdata(i1).Y);
-                        if strcmp(categoryName, 'depare')
-
-                                fullSourceFile = char(A(1, i));
-                                pattern = '(?<=output_)(\w+)(?=_depare)';
-                                sourceFile = regexp(fullSourceFile, pattern, 'match', 'once');
-                                BoundingBox = mapdata(i1).BoundingBox;
-                            if isfield(mapdata(i1), 'SOUACC')
-                                souacc = mapdata(i1).SOUACC;
-                            else
-                                souacc = NaN;
-                            end
-                            if isfield(mapdata(i1), 'VERDAT')
-                                verdat = mapdata(i1).VERDAT;
-                            else
-                                verdat = NaN;
-                            end
-                            % Store detailed info in the 'info' field
-                            memory.info = [memory.info, struct('polygon', pgon_x, 'sourceFile', sourceFile, 'SOUACC', souacc, 'VERDAT', verdat, 'boundingbox', BoundingBox)];
+                    end
+                    if isWtwaxs
+                        fullSourceFile = char(A(1, i));
+                        sourceFile = regexp(fullSourceFile, '(?<=output_)(\w+)(?=_wtwaxs)', 'match', 'once');
+                        for nn = 1:n_mapdata
+                            infoIdx = infoIdx + 1;
+                            infoCells{infoIdx} = struct('X', mapdata(nn).X, 'Y', mapdata(nn).Y, 'sourceFile', sourceFile); 
                         end
-                        memory.polygons = union(memory.polygons, pgon_x); % Store combined polygons
+                    end
+                    memory.lines = [memory.lines, [cell2mat(X); cell2mat(Y)]];
+                elseif strcmp(geomType, 'Polygon')
+                    if isDepare
+                        fullSourceFile = char(A(1, i));
+                        sourceFile = regexp(fullSourceFile, '(?<=output_)(\w+)(?=_depare)', 'match', 'once');
+                        hasSouacc = isfield(mapdata, 'SOUACC');
+                        hasVerdat = isfield(mapdata, 'VERDAT');
+                        hasDrval1 = isfield(mapdata, 'DRVAL1');
+                        hasDrval2 = isfield(mapdata, 'DRVAL2');
+                    end
+                    for i1 = 1:n_mapdata
+                        px = mapdata(i1).X;
+                        py = mapdata(i1).Y;
+                        if isDepare
+                            if hasSouacc, souacc = mapdata(i1).SOUACC; else, souacc = NaN; end
+                            if hasVerdat, verdat = mapdata(i1).VERDAT; else, verdat = NaN; end
+                            if hasDrval1, drval1 = mapdata(i1).DRVAL1; else, drval1 = NaN; end
+                            if hasDrval2, drval2 = mapdata(i1).DRVAL2; else, drval2 = NaN; end
+                            infoIdx = infoIdx + 1;
+                            infoCells{infoIdx} = struct('X', px, 'Y', py, 'sourceFile', sourceFile, ...
+                                'SOUACC', souacc, 'VERDAT', verdat, ...
+                                'DRVAL1', drval1, 'DRVAL2', drval2, ...
+                                'boundingbox', mapdata(i1).BoundingBox); 
+                        end
+                        all_X{end+1} = px; 
+                        all_Y{end+1} = py; 
                     end
                 end
+            end
+            if infoIdx > 0
+                memory.info = [infoCells{:}];
+            end
+            if ~isempty(all_X)
+                combined_X = cell2mat(all_X);
+                combined_Y = cell2mat(all_Y);
+                warning('off', 'MATLAB:polyshape:repairedBySimplify');
+                warning('off', 'MATLAB:polyshape:boundary3Points');
+                % Create a polyshape object with the combined X and Y coordinates, simplifying if it's a depare category
+                memory.polygons = polyshape(combined_X, combined_Y, 'Simplify', isDepare);
+                warning('on', 'MATLAB:polyshape:repairedBySimplify');
+                warning('on', 'MATLAB:polyshape:boundary3Points');
             end
         end
 
             function plotGeometries(geom)
-                % Defines the color mapping
                 colorMap = containers.Map({'depare', 'bridge', 'wtwaxs', 'lndare'}, ...
                                       {[0.12, 0.56, 1.0], 'none', [0.75, 0.75, 0.75], [0.85, 0.65, 0.41]});
                 axis auto;
                 hold on;
-   if isfield(geom, 'polygons') && ~isempty(geom.polygons.Vertices) && ~isempty(geom.polygons)
-        category = geom.name;
+                category = geom.name;
 
-        % Special handling for 'depare' category
-        if strcmp(category, 'depare')
-            info_data = geom.info;
-            max_depth = max([info_data.SOUACC, info_data.VERDAT]);
-            min_depth = 0; % Fixed as 0 to avoid negative normalization problems
-
-            % Traverse each info_data structure
-            for i = 1:numel(info_data)
-                polygon = info_data(i).polygon;
-                souacc = info_data(i).SOUACC;
-                verdat = info_data(i).VERDAT;
-
-                % Choose suitable color
-                if ~isnan(souacc)
-                    depth_value = souacc;
-                elseif ~isnan(verdat)
-                    depth_value = verdat;
-                else
-                    depth_value = NaN; % If there is no depth, set NAN
+    if strcmp(category, 'depare') && isfield(geom, 'info') && ~isempty(geom.info)
+        info_data = geom.info;
+        nPoly = numel(info_data);
+        depths = maps.charted_depth(info_data).';
+        validDepths = depths(~isnan(depths));
+        if ~isempty(validDepths)
+            max_depth = max(validDepths);
+        else
+            max_depth = 1;
+        end
+        min_depth = 0;
+        colors = zeros(nPoly, 3);
+        for i = 1:nPoly
+            dv = depths(i);
+            if isnan(dv)
+                colors(i,:) = [0.5, 0.5, 0.5];
+            elseif dv < 0
+                colors(i,:) = [0.85, 0.65, 0.13];
+            else
+                nd = (dv - min_depth) / (max_depth - min_depth + eps);
+                colors(i,:) = [0, 1 - nd, 1];
+            end
+        end
+        [uniqueColors, ~, colorIdx] = unique(round(colors, 4), 'rows');
+        for ci = 1:size(uniqueColors, 1)
+            polyIndices = find(colorIdx == ci);
+            % Plot each polygon with its unique color
+            for pi = 1:numel(polyIndices)
+                k = polyIndices(pi);
+                px = info_data(k).X;
+                py = info_data(k).Y;
+                good = ~isnan(px) & ~isnan(py);
+                if nnz(good) < 3
+                    continue;
                 end
-
-                % Choose color based on the depth
-                if ~isnan(depth_value)
-                    if depth_value < 0
-                        color = [0.85, 0.65, 0.13]; % Earthy yellow is used for negative values
-                    else
-                        
-                        normalized_depth = (depth_value - min_depth) / (max_depth - min_depth);
-                        color = [0, 1 - normalized_depth, 1]; % Blue base, the deeper, the darker the color
-                    end
-                else
-                    color = [0.5, 0.5, 0.5]; % If there is no depth info, skip it using gray color
-                end
-
-                % plot polygon
-                pgon_dp = plot(polygon, 'FaceColor', color, 'EdgeColor', 'none');
+                patch(px(good), py(good), uniqueColors(ci,:), 'EdgeColor', 'none');
+            end
+        end
+    elseif isfield(geom, 'polygons') && ~isempty(geom.polygons.Vertices)
+        if isKey(colorMap, category)
+            if strcmp(category, 'bridge')
+                plot(geom.polygons, 'FaceColor', [0.75, 0.75, 0.75], 'FaceAlpha', 0.3);
+            else
+                plot(geom.polygons, 'FaceColor', colorMap(category));
             end
         else
-            % For other categories
-            if isKey(colorMap, category)
-                if strcmp(category, 'bridge')
-                    pgon_bg = plot(geom.polygons, 'FaceColor', [0.75, 0.75, 0.75], 'FaceAlpha', 0.3);
-                else
-                    pgon_bg = plot(geom.polygons, 'FaceColor', colorMap(category));
-                end
-            else
-                pgon_bg = plot(geom.polygons);
-            end
+            plot(geom.polygons);
         end
     end
             
