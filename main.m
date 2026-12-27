@@ -9,18 +9,25 @@ fprintf('%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 % Prompt user to provide the directory for shape files
 usePackageShapeFiles = input('Do you want to use the maps included in the package? (y/n): ', 's');
     
+ship_gap = 5; % minimum hull-to-hull gap between ships (m)
 if strcmpi(usePackageShapeFiles, 'y')
     % Prompt user to choose the area
-    areaChoice = input('Choose the area\n 1 for Albert canal or,\n 2 for Gent area: ');
+    areaChoice = input(['Choose the area\n 1 for Albert canal,\n 2 for Gent area, or\n' ...
+                        ' 3 for Port of Rotterdam: ']);
     switch areaChoice
         case 1
         shapeFileDirectory = fullfile(pwd, 'maps','demo','.shp', 'Albert canal');
         defaultStart = [4.4266966, 51.2383286];  % Default values for Albert canal
-        defaultEnd = [4.5088209, 51.2361481];   
+        defaultEnd = [4.5088209, 51.2361481];
         case 2
         shapeFileDirectory = fullfile(pwd, 'maps','demo','.shp', 'Gent area');
         defaultStart = [3.65876, 51.066];  % Default values for Gent area
         defaultEnd = [3.70328, 51.0254];
+        case 3
+        shapeFileDirectory = fullfile(pwd, 'maps','demo','.shp', 'Port of Rotterdam'); % Nieuwe Waterweg corridor
+        defaultStart = [4.42795, 51.89630];
+        defaultEnd = [4.45865, 51.89890];
+        ship_gap = 20;
         otherwise
         error('Invalid choice. Please run the program again and select a valid area.');
     end
@@ -35,8 +42,15 @@ fprintf('Shape files directory set to: %s\n', shapeFileDirectory);
 % Create a 'process' class object and plot the area
 desirename=["depare","bridge","wtwaxs","lndare"];
 warning('off','MATLAB:polyshape:repairedBySimplify');
-process = maps.processor(desirename, shapeFileDirectory);
-process.plot();
+simBbox = [];
+if ~isempty(defaultStart) && ~isempty(defaultEnd)
+    ptMin = min([defaultStart; defaultEnd], [], 1);
+    ptMax = max([defaultStart; defaultEnd], [], 1);
+    buf = max(max(ptMax - ptMin), 0.03);
+    simBbox = [ptMin(1)-buf, ptMin(2)-buf; ptMax(1)+buf, ptMax(2)+buf];
+end
+pgon_memory = maps.load_region(desirename, shapeFileDirectory, simBbox);
+maps.plot_region(pgon_memory);
 
 %% Initialisation
 t_f = 1e5; % final simulation time (sec)
@@ -64,8 +78,8 @@ else
     endPoint = [end_long, end_lat];
 end
 
-% Create a 'plan' class object and provide it the start and end points, plot the path
-plan = maps.planner(process.pgon_memory);
+% Create planner and plan the path
+plan = maps.planner(pgon_memory);
 plan = plan.plan_path([startPoint(1), startPoint(2)], [endPoint(1), endPoint(2)]);
 plan.plot_path(2);
 
@@ -114,7 +128,7 @@ K_dash = vessel1.model.KTindex.K_dash;
 T_dash = vessel1.model.KTindex.T_dash;
 % Create and initialise control class object
 pid_params = struct("K_p",120,"T_i",20,"T_d",10,"psi_d_old",0,"error_old",0);
-mpc_params = struct('Ts', 0.2, 'N', 80, 'headingGain', 100, 'rudderGain', 0.005, 'max_iter', 100, 'deltaMAX', 34, 'K_dash', K_dash, 'T_dash', T_dash, 'L', L);
+mpc_params = struct('Ts', 0.2, 'N', 80, 'headingGain', 100, 'rudderGain', 0.005, 'max_iter', 100, 'deltaMAX', 34, 'K_dash', K_dash, 'T_dash', T_dash, 'L', L, 'w_r', 1e4); % w_r: yaw-rate damping (heading-form cost)
 Flag_cont = input('Select the controller (Type 1 for PID or 2 for MPC): '); 
 
 vessel1.control.output = [200; 0]; % Initial control
@@ -134,9 +148,14 @@ end
 
 add_ts_vessel = input('Do you want to add a target vessel? (y/n): ', 's');
 if strcmpi(add_ts_vessel, 'y')
+    share_routes = input('Do the ships share their planned routes? (y/n, n = each ship predicts the other''s route): ', 's');
+    fairway = pgon_memory(strcmp({pgon_memory.name}, 'wtwaxs')).lines;
     % Initialize colision avoidance
-    vessel1.colav.alg = sbmpc(10, colav_dt);
+    vessel1.colav.alg = sbmpc(45, colav_dt, 'U_ca_', 1, 'D_SAFE_', ship_gap); % course-only at fixed rpm
     vessel1.colav.alg = vessel1.colav.alg.set_depare_polyshape(plan.depare_polyshape, lat0, lon0);
+    vessel1.colav.alg = vessel1.colav.alg.set_fairway(fairway, lat0, lon0);
+    vessel1.wp.pos = vessel1.colav.alg.starboard_route(vessel1.wp.pos);
+    vessel1.guidance.lead = 45; vessel1.guidance.K_p = 1/100; % turn early and hold the shifted route closely
     vessel1.colav.param = [1; 0]; % chi_m, U_m
 end
 
@@ -162,14 +181,14 @@ if strcmpi(add_ts_vessel, 'y')
         endPoint = [end_long, end_lat];
     end
    
-    % Create a 'plan' class object and provide it the start and end points, plot the path
-    plan = maps.planner(process.pgon_memory);
-    plan = plan.plan_path([startPoint(1), startPoint(2)], [endPoint(1), endPoint(2)]);
-    plan.plot_path(2);
+    % Reuse the pre-built planner graph for the target vessel
+    plan2 = maps.planner(pgon_memory);
+    plan2 = plan2.plan_path([startPoint(1), startPoint(2)], [endPoint(1), endPoint(2)]);
+    plan2.plot_path(2);
     
     %
-    wp_wgs84 = plan.path_points;
-    wp_depths = plan.path_depths;
+    wp_wgs84 = plan2.path_points;
+    wp_depths = plan2.path_depths;
     if isnan(wp_wgs84(end,1))
         wp_wgs84 = wp_wgs84(1:end-1,:);
         wp_depths = wp_depths(1:end-1);
@@ -209,7 +228,7 @@ if strcmpi(add_ts_vessel, 'y')
     T_dash = vessel2.model.KTindex.T_dash;
     % Create and initialise control class object
     pid_params = struct("K_p",120,"T_i",20,"T_d",10,"psi_d_old",0,"error_old",0);
-    mpc_params = struct('Ts', 0.2, 'N', 80, 'headingGain', 100, 'rudderGain', 0.005, 'max_iter', 200, 'deltaMAX', 34, 'K_dash', K_dash, 'T_dash', T_dash, 'L', L);
+    mpc_params = struct('Ts', 0.2, 'N', 80, 'headingGain', 100, 'rudderGain', 0.005, 'max_iter', 200, 'deltaMAX', 34, 'K_dash', K_dash, 'T_dash', T_dash, 'L', L, 'w_r', 1e4); % w_r: yaw-rate damping (heading-form cost)
     vessel2.control.output = [200; 0]; % Initial control
     vessel2.control.param = [];
     vessel2.err.xtetot = 0;
@@ -224,8 +243,15 @@ if strcmpi(add_ts_vessel, 'y')
     end
 
     % Initialize collision avoidance
-    vessel2.colav.alg = sbmpc(10, colav_dt);
-    vessel2.colav.alg = vessel2.colav.alg.set_depare_polyshape(plan.depare_polyshape, lat0, lon0);
+    vessel2.colav.alg = sbmpc(45, colav_dt, 'U_ca_', 1, 'D_SAFE_', ship_gap); % course-only at fixed rpm
+    vessel2.colav.alg = vessel2.colav.alg.set_depare_polyshape(plan2.depare_polyshape, lat0, lon0);
+    vessel2.colav.alg = vessel2.colav.alg.set_fairway(fairway, lat0, lon0);
+    vessel2.wp.pos = vessel2.colav.alg.starboard_route(vessel2.wp.pos);
+    vessel2.guidance.lead = 45; vessel2.guidance.K_p = 1/100; % turn early and hold the shifted route closely
+    if ~strcmpi(share_routes, 'n')
+        vessel1.colav.alg.ts_routes = {vessel2.wp.pos};
+        vessel2.colav.alg.ts_routes = {vessel1.wp.pos};
+    end
     vessel2.colav.param = [1; 0]; % chi_m, U_m
 end
 

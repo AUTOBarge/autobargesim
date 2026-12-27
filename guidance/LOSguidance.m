@@ -16,6 +16,7 @@ classdef LOSguidance < guidance
 
     properties 
         K_p
+        lead = 0 % start turning this far before a bend [m]
     end
     
     methods
@@ -88,6 +89,13 @@ classdef LOSguidance < guidance
                 chi_r = atan2(-(self.K_p * e), 1);
             elseif angle_out == 2
                 chi_r = atan2(-(self.K_p * e), 1) - asin(x(2)/x_los(4) + 1e-4);
+            end
+            if self.lead > 0 && wp_idx < n_wps
+                % Use the course of the segment that lies lead metres ahead along the route.
+                d = diff(wp_pos(:, wp_idx:end), 1, 2);
+                along = [cos(alpha), sin(alpha)] * (x_los(1:2) - wp_pos(:, wp_idx));
+                k = find([0, cumsum(vecnorm(d(:, 1:end-1), 2, 1))] <= max(along + self.lead, 0), 1, 'last');
+                alpha = atan2(d(2, k), d(1, k));
             end
             chi_d_raw = utils.wrap_angle_to_pmpi(alpha + chi_r);
 

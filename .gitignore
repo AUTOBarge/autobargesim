@@ -1,8 +1,13 @@
 # Ignore MATLAB temporary files
 *.asv
 
-# Ignore CSV files (to prevent accidentally commiting a large file)
+# Ignore CSV files 
 *.csv
 maps/demo/.shp/Albert canal/processed_data.mat
 maps/demo/.shp/Gent area/processed_data.mat
+region_cache_*.mat
+.plannercache/
 IMPROVEMENTS.md
+Port_of_Rotterdam_2026-04-21
+maps/demo/0002shp_tool/fetch_region.py
+.claude

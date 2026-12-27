@@ -1,75 +1,41 @@
+% Builds the release zip from the last commit, leaving out ignored, untracked and '-do_not_publish' files
 clear
 clc
 
-% Starting
 disp('======== RELEASE LOG ========')
-disp('Initializing the release process...');
+repo = fileparts(fileparts(mfilename('fullpath')));
+git = sprintf('git -C "%s" ', repo);
 
-% Checklist
-questions = {
-    'Did you commit all files?', ...
-    'Did you update the software version?', ...
-    'Does the release folder name have the format: autobargesim-v{version_number}', ...
-};
-for i = 1:length(questions)
-    userResponse = questdlg(questions{i}, 'Release checklist', 'Yes', 'No', 'Yes');
-    
-    if strcmp(userResponse, 'No')
-        disp('Checklist failed! Existing release...');
-        return
-    end
+% Check that the last commit is what should be released
+[failed, changes] = system([git 'status --porcelain']);
+assert(~failed, 'Git could not read the repository: %s', changes);
+assert(isempty(strtrim(changes)), 'Commit or discard these changes first:\n%s', changes);
+
+info = load(fullfile(repo, 'info.mat'));
+version = regexprep(info.metadata.version, '^v', '');
+name = ['autobargesim-v' version];
+[~, tag] = system([git 'tag --list v' version]);
+assert(isempty(strtrim(tag)), 'v%s is already released. Set a new version with absim_updatever and commit info.mat.', version);
+
+[~, commit] = system([git 'log -1 --format="%h %s"']);
+fprintf('Version: %s\nCommit: %s\n', version, strtrim(commit));
+if ~strcmp(questdlg(['Create ' name '.zip from the last commit?'], 'Release', 'Yes', 'No', 'Yes'), 'Yes')
+    disp('Release cancelled.');
+    return
 end
 
-% Copy all files and folders
-disp('Copying files and folders to the release directory');
-fromRepo = uigetdir(pwd, 'Select repository folder');
-toRepo = uigetdir(pwd, 'Select release folder');
-items = dir(fromRepo);
-for i = 1:length(items)
-    itemName = items(i).name;
-    
-    if strcmp(itemName, '.') || strcmp(itemName, '..')
-        continue;
-    end
-    
-    fullPath = fullfile(fromRepo, itemName);
-    
-    if ~strcmp(itemName, '.git')
-        if items(i).isdir
-            mkdir(fullfile(toRepo, itemName)); 
-            copyfile(fullPath, fullfile(toRepo, itemName));
-            fprintf('Copied folder: %s\n', fullPath);
-        else
-            % If it's a file, copy it directly
-            copyfile(fullPath, toRepo);
-            fprintf('Copied file: %s\n', fullPath);
-        end
-    end
+% Export the committed files
+outDir = uigetdir(fileparts(repo), 'Select the folder for the release zip');
+if isequal(outDir, 0)
+    disp('Release cancelled.');
+    return
 end
+zipFile = fullfile(outDir, [name '.zip']);
+assert(~isfile(zipFile), '%s already exists.', zipFile);
+[failed, msg] = system(sprintf(['%sarchive --format=zip --prefix=%s/ -o "%s" HEAD -- . ' ...
+    '":(exclude,glob)**/*-do_not_publish/**" ":(exclude,glob)**/*-do_not_publish*" ":(exclude).gitignore"'], git, name, zipFile));
+assert(~failed, 'The export failed: %s', msg);
 
-% Delete unnecessary files
-disp('Deleting unnecessary files and folders');
-items = dir(toRepo);
-for i = 1:length(items)
-    itemName = items(i).name;
-
-    if contains(itemName, '-do_not_publish')
-        fullPath = fullfile(toRepo, itemName);
-        if items(i).isdir
-            rmdir(fullPath, 's');
-            fprintf('Deleted folder: %s\n', fullPath);
-        else
-            delete(fullPath);
-            fprintf('Deleted file: %s\n', fullPath);
-        end
-    end
-end
-fullPath = fullfile(toRepo, '.gitignore');
-delete(fullPath);
-fprintf('Deleted file: %s\n', fullPath);
-fullPath = fullfile(toRepo, '.git');
-rmdir(fullPath, 's');
-fprintf('Deleted folder: %s\n', fullPath);
-
-disp('Release completed!')
+details = dir(zipFile);
+fprintf('Created %s (%.0f MB)\n', zipFile, details.bytes / 1e6);
 disp('=============================')

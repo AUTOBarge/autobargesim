@@ -24,6 +24,8 @@ wp_idx = 1;
 los = LOSguidance();
 % State of own ship w.r.t inertial coordinate frame state_x=[x, y, chi, U]
 state = x_0;
+
+chi_prev = state(6);
 % sampling time
 Tp=0.05;
 % temporary variable
@@ -34,7 +36,8 @@ for i=1:800
     % Find the active waypoint
     wp_idx = los.find_active_wp_segment(wp_pos, state, wp_idx);
     % Call LOS algorithm
-    [chi, U] = los.compute_LOSRef(wp_pos, wp_speed, state, wp_idx,1);
+    [chi, U] = los.compute_LOSRef(wp_pos, wp_speed, state, wp_idx,1, chi_prev);
+    chi_prev = chi;
 
     % Update state
     state_new(4) =state(4) + Tp*U*cos(state(6));

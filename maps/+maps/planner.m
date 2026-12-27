@@ -91,10 +91,26 @@ classdef planner
         bank_seg_starts_m
         bank_seg_ends_m
         depare_polyshape
+        nav_polygon        % depare vertices decimated ~5:1, for navigability screening only
+        depare_X
+        depare_Y
+        depare_info_polys
+        depare_bbox_mat
+        depare_grid
+        depare_grid_origin
+        depare_grid_cell_size
+        depare_grid_dims
+        bank_seg_v
+        bank_seg_lsq
+        bank_grid
+        bank_grid_origin
+        bank_grid_cell_size
+        bank_grid_dims        
         vessel_beam
         safety_margin_m
         k_bank
         R_min
+        corner_min_deg
         max_segment_length_m
     end
 
@@ -106,6 +122,7 @@ classdef planner
             addParameter(p, 'SafetyMargin', 5.5, @(x) validateattributes(x, {'double'}, {'scalar', '>=', 0}));
             addParameter(p, 'KBank', 30.0, @(x) validateattributes(x, {'double'}, {'scalar', '>=', 0}));
             addParameter(p, 'RMin', 150.0, @(x) validateattributes(x, {'double'}, {'scalar', '>=', 0}));
+            addParameter(p, 'CornerMinDeg', 10.0, @(x) validateattributes(x, {'double'}, {'scalar', '>=', 0}));
             addParameter(p, 'MaxSegmentLength', 50.0, @(x) validateattributes(x, {'double'}, {'scalar', '>', 0}));
             parse(p, varargin{:});
             obj.pgon_memory = pgon_memory;
@@ -113,11 +130,38 @@ classdef planner
             obj.safety_margin_m = p.Results.SafetyMargin;
             obj.k_bank = p.Results.KBank;
             obj.R_min = p.Results.RMin;
+            obj.corner_min_deg = p.Results.CornerMinDeg;
             obj.max_segment_length_m = p.Results.MaxSegmentLength;
+
+            % --- Graph cache -------------------------------------------------
+            [cacheFile, cacheStamp] = local_graph_cache_file(pgon_memory, [obj.vessel_beam, ...
+                obj.safety_margin_m, obj.k_bank, obj.R_min, obj.corner_min_deg, obj.max_segment_length_m]);
+            if ~isempty(cacheFile) && isfile(cacheFile)
+                try
+                    S = load(cacheFile, 'planner_obj');
+                    obj = S.planner_obj;
+                    fprintf('Planner graph cache: hit (%s)%s', cacheFile, newline);
+                    return;
+                catch
+                    % Unreadable or stale-format cache: fall through and rebuild.
+                end
+            end
+
             obj = obj.extractData();
             obj = obj.prepareBankGeometry();
             obj = obj.buildGraph();
             obj = obj.checkAndConnectComponents();
+
+            if ~isempty(cacheFile)
+                try
+                    planner_obj = obj;
+                    save(cacheFile, 'planner_obj', 'cacheStamp', '-v7.3');
+                    local_prune_stale_graphs(fileparts(cacheFile), cacheFile, cacheStamp);
+                catch ME
+                    warning('maps:planner:cacheWriteFailed', ...
+                        'Planner graph cache not written (%s): %s', cacheFile, ME.message);
+                end
+            end
         end
 
         function obj = plan_path(obj, given_point1, given_point2)
@@ -167,10 +211,14 @@ classdef planner
 
             obj = obj.attachLiteralEndpoints(in_polygon1, in_polygon2);
 
+            obj = obj.pruneShortLegs();
+
             obj = obj.smoothArcsAtCorners();
 
             obj = obj.densifyPath();
             obj = obj.pullToCenter();
+
+            obj = obj.pruneShortLegs();
 
             obj = obj.auditPathClearance();
       end
@@ -314,6 +362,51 @@ end
             index2 = find(strcmp({obj.pgon_memory.name}, 'depare'));
             polygon_data = obj.pgon_memory(index2).polygons;
             obj.polygon = polygon_data.Vertices; 
+            % Cache the depare polyshape here, reusing the object the processor
+            % already built. 
+            obj.depare_polyshape = polygon_data;
+            obj.nav_polygon = decimate_rings(obj.polygon, 5);
+
+            depare_info = obj.pgon_memory(index2).info;
+            n_depare = numel(depare_info);
+            bbox = zeros(n_depare, 4);
+            for di = 1:n_depare
+                bb = depare_info(di).boundingbox;
+                bbox(di, :) = [bb(1,1), bb(2,1), bb(1,2), bb(2,2)];
+                px = depare_info(di).X;
+                py = depare_info(di).Y;
+                while ~isempty(px) && isnan(px(end))
+                    px(end) = []; py(end) = [];
+                end
+                if ~isempty(px) && (px(1) ~= px(end) || py(1) ~= py(end))
+                    px(end+1) = px(1); py(end+1) = py(1); 
+                end
+                depare_info(di).X = px;
+                depare_info(di).Y = py;
+            end
+            obj.depare_info_polys = depare_info;
+            obj.depare_bbox_mat = bbox;
+
+            d_cs = 0.005;
+            obj.depare_grid_cell_size = d_cs;
+            d_origin = [min(bbox(:,1)), min(bbox(:,3))] - d_cs;
+            obj.depare_grid_origin = d_origin;
+            d_nx = ceil((max(bbox(:,2)) - d_origin(1)) / d_cs) + 1;
+            d_ny = ceil((max(bbox(:,4)) - d_origin(2)) / d_cs) + 1;
+            obj.depare_grid_dims = [d_nx, d_ny];
+            d_grid = cell(d_nx, d_ny);
+            for di = 1:n_depare
+                gx_lo = max(1, floor((bbox(di,1) - d_origin(1)) / d_cs) + 1);
+                gx_hi = min(d_nx, floor((bbox(di,2) - d_origin(1)) / d_cs) + 1);
+                gy_lo = max(1, floor((bbox(di,3) - d_origin(2)) / d_cs) + 1);
+                gy_hi = min(d_ny, floor((bbox(di,4) - d_origin(2)) / d_cs) + 1);
+                for gx = gx_lo:gx_hi
+                    for gy = gy_lo:gy_hi
+                        d_grid{gx, gy} = [d_grid{gx, gy}, di];
+                    end
+                end
+            end
+            obj.depare_grid = d_grid;
 
             index3 = find(strcmp({obj.pgon_memory.name}, 'lndare'));
             polygon_data_land = obj.pgon_memory(index3).polygons;
@@ -437,7 +530,8 @@ end
                     for k = 2:K
                         j = idx_knn(i, k);
                         d_m = dist_knn(i, k);
-                        if i < j && bins(i) ~= bins(j) && d_m < local_bridge_threshold_m
+                        if i < j && bins(i) ~= bins(j) && d_m < local_bridge_threshold_m ...
+                                && obj.leg_is_navigable(obj.unique_coords(i, :), obj.unique_coords(j, :))
                             new_pairs(end+1, :) = [i, j];
                             new_dists(end+1, 1) = d_m;
                         end
@@ -452,31 +546,72 @@ end
             end
 
             num_components = max(bins);
-            while num_components > 1
-                min_dist = inf;
-                min_pair = [];
+            if num_components > 1
+                % Connect the remaining components with one Kruskal pass.
+                nTryPerPair = 25;
+
+                comp_nodes = cell(1, num_components);
+                for i = 1:num_components
+                    comp_nodes{i} = find(bins == i);
+                end
+
+                cI = {}; cJ = {}; cD = {};
                 for i = 1:num_components
                     for j = i+1:num_components
-                        nodes_i = find(bins == i);
-                        nodes_j = find(bins == j);
-                        for u = nodes_i
-                            for v = nodes_j
-                                d = pdist2(obj.unique_coords(u, :), obj.unique_coords(v, :));
-                                if d < min_dist
-                                    min_dist = d;
-                                    min_pair = [u, v];
-                                end
-                            end
-                        end
+                        ni = comp_nodes{i};
+                        nj = comp_nodes{j};
+                        D = pdist2(coords_m(ni, :), coords_m(nj, :));
+                        [dsort, ord] = sort(D(:), 'ascend');
+                        nTry = min(numel(ord), nTryPerPair);
+                        [r, c] = ind2sub(size(D), ord(1:nTry));
+                        cI{end+1} = reshape(ni(r(:)), [], 1); 
+                        cJ{end+1} = reshape(nj(c(:)), [], 1); 
+                        cD{end+1} = reshape(dsort(1:nTry), [], 1); 
                     end
                 end
-                connect_diff_m = (obj.unique_coords(min_pair(2), :) - obj.unique_coords(min_pair(1), :)) .* obj.bank_m_per_deg;
-                connect_w = norm(connect_diff_m);
-                obj.edges = [obj.edges; min_pair];
-                obj.edge_weights = [obj.edge_weights; connect_w];
-                obj.G = graph(obj.edges(:, 1), obj.edges(:, 2), obj.edge_weights);
-                bins = conncomp(obj.G);
-                num_components = max(bins);
+                CI = vertcat(cI{:}); CJ = vertcat(cJ{:}); CD = vertcat(cD{:});
+                [CD, ord] = sort(CD, 'ascend');
+                CI = CI(ord); CJ = CJ(ord);
+
+                root = 1:num_components;
+                nJoin = 0;
+                addP = zeros(0, 2); addW = zeros(0, 1);
+
+                % Pass 1: navigable legs only.
+                for q = 1:numel(CD)
+                    if nJoin >= num_components - 1; break; end
+                    [a, root] = local_uf_find(root, bins(CI(q)));
+                    [b, root] = local_uf_find(root, bins(CJ(q)));
+                    if a == b; continue; end
+                    if obj.leg_is_navigable(obj.unique_coords(CI(q), :), ...
+                                            obj.unique_coords(CJ(q), :))
+                        root(a) = b;
+                        nJoin = nJoin + 1;
+                        addP(end+1, :) = [CI(q), CJ(q)]; 
+                        addW(end+1, 1) = CD(q); 
+                    end
+                end
+
+                % Pass 2: where no navigable leg spans a gap, fall back to the closest
+                % leg so the graph still connects.
+                if nJoin < num_components - 1
+                    for q = 1:numel(CD)
+                        if nJoin >= num_components - 1; break; end
+                        [a, root] = local_uf_find(root, bins(CI(q)));
+                        [b, root] = local_uf_find(root, bins(CJ(q)));
+                        if a == b; continue; end
+                        root(a) = b;
+                        nJoin = nJoin + 1;
+                        addP(end+1, :) = [CI(q), CJ(q)]; 
+                        addW(end+1, 1) = CD(q); 
+                    end
+                end
+
+                if ~isempty(addP)
+                    obj.edges = [obj.edges; addP];
+                    obj.edge_weights = [obj.edge_weights; addW];
+                    obj.G = graph(obj.edges(:, 1), obj.edges(:, 2), obj.edge_weights);
+                end
             end
         end
 
@@ -488,8 +623,13 @@ end
                 num_points = length(segment.x);
                 segment_indices = [segment_indices; repmat(i, num_points, 1)];
             end
-            [start_point, start_dist] = knnsearch(obj.all_points, given_point1);
-            [end_point, end_dist] = knnsearch(obj.all_points, given_point2);
+            % Consider the nearest few nodes and take the first whose
+            % connecting leg stays inside the water polygon.
+            nCand = min(10, size(obj.all_points, 1));
+            cand1 = knnsearch(obj.all_points, given_point1, 'K', nCand);
+            cand2 = knnsearch(obj.all_points, given_point2, 'K', nCand);
+            start_point = obj.pick_navigable_node(given_point1, cand1);
+            end_point   = obj.pick_navigable_node(given_point2, cand2);
             start_segment = segment_indices(start_point);
             end_segment = segment_indices(end_point);
             
@@ -623,8 +763,6 @@ end
         end
 
         function obj = pullToCenter(obj)
-            % This function iteratively shifts each interior path point (except the first and last) 
-            % toward the midpoint of its two nearest points on the bank.
             if isempty(obj.bank_seg_starts_m) || size(obj.path_points, 1) < 3
                 return;
             end
@@ -635,19 +773,63 @@ end
             if k_lo > k_hi
                 return;
             end
-            for iter = 1:20
+
+            starts_m = obj.bank_seg_starts_m;
+            ends_m = obj.bank_seg_ends_m;
+            sv = obj.bank_seg_v;
+            sl = obj.bank_seg_lsq;
+            anchor = obj.bank_anchor_lonlat;
+            m_per_deg = obj.bank_m_per_deg;
+            polys = obj.depare_info_polys;
+            d_grid = obj.depare_grid;
+            d_origin = obj.depare_grid_origin;
+            d_cs = obj.depare_grid_cell_size;
+            d_dims = obj.depare_grid_dims;
+            has_depare = ~isempty(d_grid);
+            path_pts = obj.path_points;
+
+            seg_min_x = min(starts_m(:,1), ends_m(:,1));
+            seg_max_x = max(starts_m(:,1), ends_m(:,1));
+            seg_min_y = min(starts_m(:,2), ends_m(:,2));
+            seg_max_y = max(starts_m(:,2), ends_m(:,2));
+            radius = 300;
+
+            nb_starts = cell(n, 1);
+            nb_sv = cell(n, 1);
+            nb_sl = cell(n, 1);
+            for k = k_lo:k_hi
+                p_m = (path_pts(k, :) - anchor) .* m_per_deg;
+                mask = seg_max_x >= p_m(1) - radius & seg_min_x <= p_m(1) + radius & ...
+                       seg_max_y >= p_m(2) - radius & seg_min_y <= p_m(2) + radius;
+                idx = find(mask);
+                nb_starts{k} = starts_m(idx, :);
+                nb_sv{k} = sv(idx, :);
+                nb_sl{k} = sl(idx);
+            end
+
+            % Cap how far any point may travel from where the router put it.
+            orig_m = (obj.path_points - anchor) .* m_per_deg;
+            seg_len = vecnorm(diff(orig_m, 1, 1), 2, 2);
+            cap_m = inf(n, 1);
+            if numel(seg_len) >= 2
+                cap_m(2:end-1) = 0.5 * min(seg_len(1:end-1), seg_len(2:end));
+            end
+
+            for iter = 1:10
                 max_shift_m = 0;
                 for k = k_lo:k_hi
-                    p_lonlat = obj.path_points(k, :);
-                    p_m = (p_lonlat - obj.bank_anchor_lonlat) .* obj.bank_m_per_deg;
+                    ks = nb_starts{k};
+                    if isempty(ks)
+                        continue;
+                    end
+                    ksv = nb_sv{k};
+                    ksl = nb_sl{k};
+                    p_m = (path_pts(k, :) - anchor) .* m_per_deg;
 
-                    v = obj.bank_seg_ends_m - obj.bank_seg_starts_m;
-                    w = p_m - obj.bank_seg_starts_m;
-                    seg_len_sq = sum(v .* v, 2);
-                    seg_len_sq(seg_len_sq < eps) = eps;
-                    t = sum(w .* v, 2) ./ seg_len_sq;
+                    w = p_m - ks;
+                    t = sum(w .* ksv, 2) ./ ksl;
                     t = max(0, min(1, t));
-                    proj = obj.bank_seg_starts_m + t .* v;
+                    proj = ks + t .* ksv;
                     diffs = p_m - proj;
                     dists = vecnorm(diffs, 2, 2);
 
@@ -657,8 +839,7 @@ end
                     end
                     dir1 = diffs(idx1, :) / d1;
 
-                    dir_from_bank = diffs ./ max(dists, eps);
-                    cos_opp = dir_from_bank * dir1.';
+                    cos_opp = (diffs ./ max(dists, eps)) * dir1.';
                     opposite_mask = cos_opp < -0.3;
                     opposite_mask(idx1) = false;
                     if ~any(opposite_mask)
@@ -668,24 +849,56 @@ end
                     opposite_dists(~opposite_mask) = inf;
                     [~, idx2] = min(opposite_dists);
 
-                    midpoint_m = (proj(idx1, :) + proj(idx2, :)) / 2;
-                    shift_m = (midpoint_m - p_m) * 0.5;
-                    new_lonlat = obj.path_points(k, :) + shift_m ./ obj.bank_m_per_deg;
-                    % Reject any shift that would land the point outside
-                    % the navigable area, this can happen at narrow pinch points.
-                    if ~isempty(obj.depare_polyshape.Vertices) && ...
-                            ~isinterior(obj.depare_polyshape, new_lonlat(1), new_lonlat(2))
+                    shift_m = ((proj(idx1, :) + proj(idx2, :)) / 2 - p_m) * 0.5;
+                    s = norm(shift_m);
+                    if s < 0.1
                         continue;
                     end
-                    if norm(shift_m) > max_shift_m
-                        max_shift_m = norm(shift_m);
+                    new_lonlat = path_pts(k, :) + shift_m ./ m_per_deg;
+
+                    % Clamp cumulative travel before the water test, so the
+                    % point that gets validated is the one actually committed.
+                    new_m = (new_lonlat - anchor) .* m_per_deg;
+                    off = new_m - orig_m(k, :);
+                    off_n = norm(off);
+                    if off_n > cap_m(k)
+                        new_m = orig_m(k, :) + off * (cap_m(k) / off_n);
+                        new_lonlat = new_m ./ m_per_deg + anchor;
+                        s = norm(new_m - (path_pts(k, :) - anchor) .* m_per_deg);
+                        if s < 0.1
+                            continue;
+                        end
                     end
-                    obj.path_points(k, :) = new_lonlat;
+
+                    if has_depare && s > 3
+                        x = new_lonlat(1); y = new_lonlat(2);
+                        gx = floor((x - d_origin(1)) / d_cs) + 1;
+                        gy = floor((y - d_origin(2)) / d_cs) + 1;
+                        inside = false;
+                        if gx >= 1 && gx <= d_dims(1) && gy >= 1 && gy <= d_dims(2)
+                            cand = d_grid{gx, gy};
+                            for ci = 1:numel(cand)
+                                if inpolygon(x, y, polys(cand(ci)).X, polys(cand(ci)).Y)
+                                    inside = true;
+                                    break;
+                                end
+                            end
+                        end
+                        if ~inside
+                            continue;
+                        end
+                    end
+
+                    if s > max_shift_m
+                        max_shift_m = s;
+                    end
+                    path_pts(k, :) = new_lonlat;
                 end
-                if max_shift_m < 0.1
+                if max_shift_m < 0.5
                     break;
                 end
             end
+            obj.path_points = path_pts;
         end
 
         function obj = densifyPath(obj)
@@ -730,6 +943,80 @@ end
             end
         end
 
+        function idx = furthestClearReach(obj, pt, fromStart)
+            % Index of the path point furthest along the route that pt can join
+            % by a straight line staying in the water and clear of the banks.
+            n = size(obj.path_points, 1);
+            if fromStart
+                order = n:-1:1;
+                idx = 1;
+            else
+                order = 1:n;
+                idx = n;
+            end
+            c0 = inf;
+            if ~isempty(obj.bank_seg_starts_m)
+                c0 = obj.clearanceAtPoints(pt);
+            end
+            for i = order
+                q = obj.path_points(i, :);
+                if fromStart
+                    a = pt; b = q;
+                else
+                    a = q; b = pt;
+                end
+                if obj.isLineInDepare(a, b) && obj.isLineClear(a, b, c0, fromStart)
+                    idx = i;
+                    return;
+                end
+            end
+        end
+
+        function tf = isLineClear(obj, p, q, c0, clicked_at_p)
+            % True when the straight shortcut from p to q holds the same bank
+            % clearance the final audit demands.
+            tf = true;
+            if isempty(obj.bank_seg_starts_m)
+                return;
+            end
+            step_m = 5;
+            d_m = norm((q - p) .* obj.bank_m_per_deg);
+            ns = max(2, min(400, ceil(d_m / step_m) + 1));
+            s = linspace(0, 1, ns).';
+            line_pts = p + s .* (q - p);
+            thr = obj.vessel_beam / 2 + obj.safety_margin_m;
+            if nargin >= 4 && c0 < thr
+                % A clicked point already inside the margin: ramp the requirement up from its own clearance over 60 m.
+                if clicked_at_p, from_click = s * d_m; else, from_click = (1 - s) * d_m; end
+                thr = min(thr, c0 + (thr - c0) * from_click / 60) - 1e-6;
+            end
+            tf = all(obj.clearanceAtPoints(line_pts) >= thr);
+        end
+
+        function obj = pruneShortLegs(obj)
+            % Drop waypoints sitting within min_leg_m of the last kept one.
+            n = size(obj.path_points, 1);
+            if n < 3
+                return;
+            end
+            min_leg_m = 1.0;
+            keep = true(n, 1);
+            last = 1;
+            for i = 2:n-1
+                d = norm((obj.path_points(i, :) - obj.path_points(last, :)) .* obj.bank_m_per_deg);
+                if d < min_leg_m
+                    keep(i) = false;
+                else
+                    last = i;
+                end
+            end
+            sync_depths = numel(obj.path_depths) == n;
+            obj.path_points = obj.path_points(keep, :);
+            if sync_depths
+                obj.path_depths = obj.path_depths(keep);
+            end
+        end
+
         function obj = removeDuplicatePoints(obj)
             % Remove duplicate points from path_points, allowing each point to appear only once
             % and maintaining the original order of appearance
@@ -762,8 +1049,17 @@ end
             x = path_points(:,1); 
             y = path_points(:,2); 
             distances = sqrt(diff(x).^2 + diff(y).^2);
-            total_distance = sum(distances);
+            % Drop zero-length legs first: duplicate sample points make interp1
+            % throw, and they carry no geometry.
+            keep = [true; distances > 0];
+            x = x(keep); y = y(keep); distances = distances(distances > 0);
+            if numel(x) == 1
+                path_points = [x, y];
+                return;
+            end
             cumulative_distances = [0; cumsum(distances)];
+            % Take the length from the cumulative vector
+            total_distance = cumulative_distances(end);
 
             % Set the lookahead distance, which determines the spacing between new path points
             lookahead_distance = 0.001; 
@@ -803,7 +1099,8 @@ end
                 matching_indices = find(strcmp({depare_info.sourceFile}, segment_name));
                 
                 for k = matching_indices
-                    polygon_unit = depare_info(k).polygon;
+                    polygon_unit_X = depare_info(k).X;
+                    polygon_unit_Y = depare_info(k).Y;
                     bbox = depare_info(k).boundingbox;
         
                     in_bbox = all(nan_path_points >= bbox(1,:), 2) & all(nan_path_points <= bbox(2,:), 2);
@@ -811,21 +1108,14 @@ end
                    if any(in_bbox)
                         bbox_indices = find(in_bbox);
                         for idx = bbox_indices'
-                            if isinterior(polygon_unit, nan_path_points(idx, 1), nan_path_points(idx, 2))
-                                depth_value = depare_info(k).SOUACC;
-                                if isnan(depth_value)
-                                    depth_value = depare_info(k).VERDAT;
-                                end
-                                
-                                nan_path_depths(idx) = depth_value;
-                                
-%                                 disp(['Point at index ', num2str(idx), ' of the start path belongs to a polygon with depth: ', num2str(depth_value)]);
+                            if inpolygon(nan_path_points(idx, 1), nan_path_points(idx, 2), polygon_unit_X, polygon_unit_Y)
+                                nan_path_depths(idx) = maps.charted_depth(depare_info(k));
                             end
                         end
                    end
                 end
             end
-            end        
+            end
 
             function [nan_path_depths, nan_path_points] = segmentDepthRecognition_ForLoop(obj, nan_segment_name, nan_path)
             % Perform smoothing and depth discrimination on the mid-segment points. Output the smoothed points and depth.
@@ -840,7 +1130,8 @@ end
                 matching_indices = find(strcmp({depare_info.sourceFile}, nan_segment_name));
                 
                 for k = matching_indices
-                    polygon_unit = depare_info(k).polygon;
+                    polygon_unit_X = depare_info(k).X;
+                    polygon_unit_Y = depare_info(k).Y;
                     bbox = depare_info(k).boundingbox;
         
                     in_bbox = all(nan_path_points >= bbox(1,:), 2) & all(nan_path_points <= bbox(2,:), 2);
@@ -848,15 +1139,8 @@ end
                    if any(in_bbox)
                         bbox_indices = find(in_bbox);
                         for idx = bbox_indices'
-                            if isinterior(polygon_unit, nan_path_points(idx, 1), nan_path_points(idx, 2))
-                                depth_value = depare_info(k).SOUACC;
-                                if isnan(depth_value)
-                                    depth_value = depare_info(k).VERDAT;
-                                end
-                                
-                                nan_path_depths(idx) = depth_value;
-                                
-%                                 disp(['Point at index ', num2str(idx), ' of the start path belongs to a polygon with depth: ', num2str(depth_value)]);
+                            if inpolygon(nan_path_points(idx, 1), nan_path_points(idx, 2), polygon_unit_X, polygon_unit_Y)
+                                nan_path_depths(idx) = maps.charted_depth(depare_info(k));
                             end
                         end
                    end
@@ -868,94 +1152,19 @@ end
             % This function stitches the user-clicked coordinates onto the planned path as
             % the literal first/last waypoint. 
             if use_literal_start
-                junction_idx = obj.findJunctionIndices();
-                keep_from = obj.chooseStartJunction(junction_idx);
-                if ~obj.isLineInDepare(obj.given_point1, obj.path_points(keep_from, :))
-                    keep_from = 1;
-                end
+                % Take the furthest path point the literal start can reach by a
+                % line that is both inside the water and holds bank clearance.
+                keep_from = obj.furthestClearReach(obj.given_point1, true);
                 start_depth = obj.lookupDepth(obj.given_point1);
                 obj.path_points = [obj.given_point1; obj.path_points(keep_from:end, :)];
                 obj.path_depths = [start_depth; obj.path_depths(keep_from:end, :)];
             end
             if use_literal_end
-                junction_idx = obj.findJunctionIndices();
-                keep_to = obj.chooseEndJunction(junction_idx);
-                if ~obj.isLineInDepare(obj.path_points(keep_to, :), obj.given_point2)
-                    keep_to = size(obj.path_points, 1);
-                end
+                keep_to = obj.furthestClearReach(obj.given_point2, false);
                 end_depth = obj.lookupDepth(obj.given_point2);
                 obj.path_points = [obj.path_points(1:keep_to, :); obj.given_point2];
                 obj.path_depths = [obj.path_depths(1:keep_to, :); end_depth];
             end
-        end
-
-        function keep_from = chooseStartJunction(obj, junction_idx)
-            % Pick the junction whose direction from given_point1 best
-            % aligns with the overall path direction (given_point1 ->
-            % given_point2) and whose prepended straight segment stays
-            % inside the navigable area.
-            n_path = size(obj.path_points, 1);
-            if isempty(junction_idx)
-                keep_from = n_path;
-                return;
-            end
-            overall = obj.given_point2 - obj.given_point1;
-            overall_unit = overall / max(norm(overall), eps);
-            n_j = length(junction_idx);
-            alignments = -inf(n_j, 1);
-            for p = 1:n_j
-                candidate = junction_idx(p);
-                v_in = obj.path_points(candidate, :) - obj.given_point1;
-                v_in_unit = v_in / max(norm(v_in), eps);
-                alignments(p) = dot(v_in_unit, overall_unit);
-            end
-            [~, order] = sort(alignments, 'descend');
-            for k = 1:n_j
-                p = order(k);
-                if alignments(p) < 0
-                    break;
-                end
-                candidate = junction_idx(p);
-                if obj.isLineInDepare(obj.given_point1, obj.path_points(candidate, :))
-                    keep_from = candidate;
-                    return;
-                end
-            end
-            keep_from = junction_idx(1);
-        end
-
-        function keep_to = chooseEndJunction(obj, junction_idx)
-            % Mirror of chooseStartJunction for the end: pick the
-            % junction whose direction toward given_point2 best aligns
-            % with the overall path direction and whose appended
-            % straight segment stays inside the navigable area.
-            if isempty(junction_idx)
-                keep_to = 1;
-                return;
-            end
-            overall = obj.given_point2 - obj.given_point1;
-            overall_unit = overall / max(norm(overall), eps);
-            n_j = length(junction_idx);
-            alignments = -inf(n_j, 1);
-            for p = 1:n_j
-                candidate = junction_idx(p);
-                v_out = obj.given_point2 - obj.path_points(candidate, :);
-                v_out_unit = v_out / max(norm(v_out), eps);
-                alignments(p) = dot(v_out_unit, overall_unit);
-            end
-            [~, order] = sort(alignments, 'descend');
-            for k = 1:n_j
-                p = order(k);
-                if alignments(p) < 0
-                    break;
-                end
-                candidate = junction_idx(p);
-                if obj.isLineInDepare(obj.path_points(candidate, :), obj.given_point2)
-                    keep_to = candidate;
-                    return;
-                end
-            end
-            keep_to = junction_idx(end);
         end
 
         function junction_idx = findJunctionIndices(obj)
@@ -971,24 +1180,22 @@ end
         end
 
         function depth = lookupDepth(obj, point)
-            % Look up the charted depth at an arbitrary (lon, lat) point by
-            % checking containment against every depare polygon. Returns
-            % NaN when the point is not inside any depare polygon.
             depth = NaN;
-            depare_index = find(strcmp({obj.pgon_memory.name}, 'depare'));
-            if isempty(depare_index)
+            if isempty(obj.depare_grid)
                 return;
             end
-            depare_info = obj.pgon_memory(depare_index).info;
-            for k = 1:numel(depare_info)
-                bbox = depare_info(k).boundingbox;
-                if all(point >= bbox(1, :)) && all(point <= bbox(2, :)) ...
-                        && isinterior(depare_info(k).polygon, point(1), point(2))
-                    depth_value = depare_info(k).SOUACC;
-                    if isnan(depth_value)
-                        depth_value = depare_info(k).VERDAT;
-                    end
-                    depth = depth_value;
+            x = point(1); y = point(2);
+            gx = floor((x - obj.depare_grid_origin(1)) / obj.depare_grid_cell_size) + 1;
+            gy = floor((y - obj.depare_grid_origin(2)) / obj.depare_grid_cell_size) + 1;
+            if gx < 1 || gx > obj.depare_grid_dims(1) || gy < 1 || gy > obj.depare_grid_dims(2)
+                return;
+            end
+            cand = obj.depare_grid{gx, gy};
+            polys = obj.depare_info_polys;
+            for ci = 1:numel(cand)
+                k = cand(ci);
+                if inpolygon(x, y, polys(k).X, polys(k).Y)
+                    depth = maps.charted_depth(polys(k));
                     return;
                 end
             end
@@ -1002,9 +1209,10 @@ end
                 obj.bank_seg_starts_m = zeros(0, 2);
                 obj.bank_seg_ends_m = zeros(0, 2);
                 obj.depare_polyshape = polyshape();
+                obj.depare_X = [];
+                obj.depare_Y = [];
                 return;
             end
-            obj.depare_polyshape = polyshape(verts);
 
             valid_rows = ~any(isnan(verts), 2);
             anchor = mean(verts(valid_rows, :), 1);
@@ -1013,29 +1221,55 @@ end
             obj.bank_anchor_lonlat = anchor;
             obj.bank_m_per_deg = [m_per_deg_lon, m_per_deg_lat];
 
-            % Build banks from the outer boundaries of depare only.
-            % Skip rings that polyshape identifies as holes. These are typically bridges
-            %  or other internal cut-outs that should not be treated as banks).
-            
+            obj.depare_X = verts(:, 1);
+            obj.depare_Y = verts(:, 2);
+
+            nan_idx = find(any(isnan(verts), 2));
+            ring_starts = [1; nan_idx + 1];
+            ring_ends   = [nan_idx - 1; size(verts, 1)];
+
             seg_starts = zeros(0, 2);
             seg_ends   = zeros(0, 2);
-            for b = 1:numboundaries(obj.depare_polyshape)
-                if ishole(obj.depare_polyshape, b)
+            for r = 1:numel(ring_starts)
+                rs = ring_starts(r);
+                re = ring_ends(r);
+                if re - rs + 1 < 3
                     continue;
                 end
-                ring = obj.depare_polyshape.boundary(b);
-                if size(ring, 1) < 3
+                ring = verts(rs:re, :);
+                if any(isnan(ring(:)))
                     continue;
                 end
                 next_ring = [ring(2:end, :); ring(1, :)];
-                seg_starts = [seg_starts; ring];
-                seg_ends   = [seg_ends;   next_ring];
+                seg_starts = [seg_starts; ring]; 
+                seg_ends   = [seg_ends;   next_ring]; 
             end
 
             seg_starts_m = (seg_starts - anchor) .* obj.bank_m_per_deg;
             seg_ends_m   = (seg_ends   - anchor) .* obj.bank_m_per_deg;
             obj.bank_seg_starts_m = seg_starts_m;
             obj.bank_seg_ends_m   = seg_ends_m;
+
+            sv = seg_ends_m - seg_starts_m;
+            sl = sum(sv .* sv, 2);
+            sl(sl < eps) = eps;
+            obj.bank_seg_v = sv;
+            obj.bank_seg_lsq = sl;
+
+            cell_sz = 200;
+            obj.bank_grid_cell_size = cell_sz;
+            seg_mid = (seg_starts_m + seg_ends_m) / 2;
+            origin = [min(seg_mid(:,1)), min(seg_mid(:,2))] - cell_sz;
+            obj.bank_grid_origin = origin;
+            gx = floor((seg_mid(:,1) - origin(1)) / cell_sz) + 1;
+            gy = floor((seg_mid(:,2) - origin(2)) / cell_sz) + 1;
+            nx = max(gx); ny = max(gy);
+            obj.bank_grid_dims = [nx, ny];
+            grid = cell(nx, ny);
+            for si = 1:numel(gx)
+                grid{gx(si), gy(si)} = [grid{gx(si), gy(si)}, si];
+            end
+            obj.bank_grid = grid;
         end
 
         function clearance_m = bank_clearance(obj, point_lonlat)
@@ -1044,46 +1278,146 @@ end
                 return;
             end
             p_m = (point_lonlat - obj.bank_anchor_lonlat) .* obj.bank_m_per_deg;
-            v = obj.bank_seg_ends_m - obj.bank_seg_starts_m;
-            w = p_m - obj.bank_seg_starts_m;
-            seg_len_sq = sum(v .* v, 2);
-            seg_len_sq(seg_len_sq < eps) = eps;
-            t = sum(w .* v, 2) ./ seg_len_sq;
+            g_cs = obj.bank_grid_cell_size;
+            g_origin = obj.bank_grid_origin;
+            g_dims = obj.bank_grid_dims;
+            grid = obj.bank_grid;
+            cx = floor((p_m(1) - g_origin(1)) / g_cs) + 1;
+            cy = floor((p_m(2) - g_origin(2)) / g_cs) + 1;
+            sr = 3;
+            cx_lo = max(1, cx-sr); cx_hi = min(g_dims(1), cx+sr);
+            cy_lo = max(1, cy-sr); cy_hi = min(g_dims(2), cy+sr);
+            sub = grid(cx_lo:cx_hi, cy_lo:cy_hi);
+            idx = [sub{:}];
+            if isempty(idx)
+                clearance_m = inf;
+                return;
+            end
+            w = p_m - obj.bank_seg_starts_m(idx, :);
+            t = sum(w .* obj.bank_seg_v(idx, :), 2) ./ obj.bank_seg_lsq(idx);
             t = max(0, min(1, t));
-            proj = obj.bank_seg_starts_m + t .* v;
+            proj = obj.bank_seg_starts_m(idx, :) + t .* obj.bank_seg_v(idx, :);
             clearance_m = min(vecnorm(p_m - proj, 2, 2));
         end
 
         function ok = isLineInDepare(obj, p1_lonlat, p2_lonlat)
-            % Sample the straight line p1->p2 at ~10 m spacing and check
-            % that the line is mostly inside depare_polyshape. 
-            if isempty(obj.depare_polyshape.Vertices)
+            if isempty(obj.depare_grid)
                 ok = true;
                 return;
             end
             diff_m = (p2_lonlat - p1_lonlat) .* obj.bank_m_per_deg;
             len_m = norm(diff_m);
-            n_samp = max(2, ceil(len_m / 10));
-            ts = linspace(0, 1, n_samp)';
-            samples = p1_lonlat + ts .* (p2_lonlat - p1_lonlat);
-            in = isinterior(obj.depare_polyshape, samples(:, 1), samples(:, 2));
-            n_out = sum(~in);
-            % Allow up to 2 samples (~20 m total) outside depare. Catches
-            % small chart-edge gaps and pinch points without permitting
-            % real land crossings on long shortcuts.
-            ok = n_out <= 2;
+            n_samp = max(2, ceil(len_m / 30));
+            polys = obj.depare_info_polys;
+            d_grid = obj.depare_grid;
+            d_origin = obj.depare_grid_origin;
+            d_cs = obj.depare_grid_cell_size;
+            d_dims = obj.depare_grid_dims;
+            n_out = 0;
+            delta = (p2_lonlat - p1_lonlat) / (n_samp - 1);
+            for si = 0:n_samp-1
+                pt = p1_lonlat + si * delta;
+                x = pt(1); y = pt(2);
+                gx = floor((x - d_origin(1)) / d_cs) + 1;
+                gy = floor((y - d_origin(2)) / d_cs) + 1;
+                found = false;
+                if gx >= 1 && gx <= d_dims(1) && gy >= 1 && gy <= d_dims(2)
+                    cand = d_grid{gx, gy};
+                    for ci = 1:numel(cand)
+                        if inpolygon(x, y, polys(cand(ci)).X, polys(cand(ci)).Y)
+                            found = true;
+                            break;
+                        end
+                    end
+                end
+                if ~found
+                    n_out = n_out + 1;
+                    if n_out > 2
+                        ok = false;
+                        return;
+                    end
+                end
+            end
+            ok = true;
+        end
+
+        function in = isInDepare(obj, qx, qy)
+            n_q = numel(qx);
+            in = false(n_q, 1);
+            polys = obj.depare_info_polys;
+            d_grid = obj.depare_grid;
+            d_origin = obj.depare_grid_origin;
+            d_cs = obj.depare_grid_cell_size;
+            d_dims = obj.depare_grid_dims;
+            for qi = 1:n_q
+                x = qx(qi);
+                y = qy(qi);
+                gx = floor((x - d_origin(1)) / d_cs) + 1;
+                gy = floor((y - d_origin(2)) / d_cs) + 1;
+                if gx < 1 || gx > d_dims(1) || gy < 1 || gy > d_dims(2)
+                    continue;
+                end
+                cand = d_grid{gx, gy};
+                for ci = 1:numel(cand)
+                    if inpolygon(x, y, polys(cand(ci)).X, polys(cand(ci)).Y)
+                        in(qi) = true;
+                        break;
+                    end
+                end
+            end
+        end
+
+        function curve_ll = overshootTurn(obj, p0_m, d0, p1_m, d1, step_m)
+            % Bounded-curvature sweep from p0 (metres, heading d0) to p1 (heading
+            % d1): the shortest Dubins path, tried from R_min down to 0.4*R_min,
+            % the first that stays inside the water with the audit's bank
+            % clearance is returned. 
+            curve_ll = [];
+            q0 = [p0_m, atan2(d0(2), d0(1))];
+            q1 = [p1_m, atan2(d1(2), d1(1))];
+            thr = obj.vessel_beam / 2 + obj.safety_margin_m;
+            for f = [1.0, 0.8, 0.65, 0.5, 0.4]
+                R = f * obj.R_min;
+                [pts, ~, ok] = local_dubins(q0, q1, R, step_m);
+                if ~ok || size(pts, 1) < 3
+                    continue;
+                end
+                ll = pts(:, 1:2) ./ obj.bank_m_per_deg + obj.bank_anchor_lonlat;
+                if ~isempty(obj.depare_bbox_mat) && ~all(obj.isInDepare(ll(:, 1), ll(:, 2)))
+                    continue;
+                end
+                if ~isempty(obj.bank_seg_starts_m) && min(obj.clearanceAtPoints(ll)) < thr
+                    continue;
+                end
+                curve_ll = ll(2:end-1, :);
+                return;
+            end
         end
 
         function obj = smoothArcsAtCorners(obj)
             % This function identifies junction points in the path and replaces sharp corners 
-            % with circular arcs of radius R_min. The new arc points are integrated into the path
-            % by replacing the original corner point.
+            % with circular arcs of radius R_min, or, where no inscribed arc fits the
+            % legs, with a bounded-curvature overshoot sweep (overshootTurn). The new
+            % points are integrated into the path by replacing the original corner.
             if obj.R_min <= 0 || size(obj.path_points, 1) < 3
                 return;
             end
-            junction_idx = obj.findJunctionIndices();
+            % Every interior corner sharper than corner_min_deg. 
             n = size(obj.path_points, 1);
-            interior = junction_idx(junction_idx > 1 & junction_idx < n);
+            Pm_all = (obj.path_points - obj.bank_anchor_lonlat) .* obj.bank_m_per_deg;
+            interior = [];
+            for i = 2:n-1
+                a_in = Pm_all(i, :) - Pm_all(i-1, :);
+                a_out = Pm_all(i+1, :) - Pm_all(i, :);
+                la = norm(a_in); lb = norm(a_out);
+                if la < eps || lb < eps
+                    continue;
+                end
+                ang = acos(max(-1, min(1, dot(a_in / la, a_out / lb))));
+                if ang > deg2rad(obj.corner_min_deg)
+                    interior(end+1) = i; 
+                end
+            end
             if isempty(interior)
                 return;
             end
@@ -1116,7 +1450,9 @@ end
                 end
                 T = obj.R_min * tan(alpha / 2);
 
-                last_kept_before = 1;
+                % An arc of radius R_min needs T = R_min*tan(alpha/2) of straight
+                % for rounding a corner
+                last_kept_before = 0;
                 for i = corner_idx - 1:-1:1
                     p_i_m = (new_points(i, :) - obj.bank_anchor_lonlat) .* obj.bank_m_per_deg;
                     if dot(p_corner_m - p_i_m, d_in) >= T
@@ -1125,13 +1461,28 @@ end
                     end
                 end
                 n_now = size(new_points, 1);
-                first_kept_after = n_now;
+                first_kept_after = 0;
                 for i = corner_idx + 1:1:n_now
                     p_i_m = (new_points(i, :) - obj.bank_anchor_lonlat) .* obj.bank_m_per_deg;
                     if dot(p_i_m - p_corner_m, d_out) >= T
                         first_kept_after = i;
                         break;
                     end
+                end
+                if last_kept_before == 0 || first_kept_after == 0 || T > len_in || T > len_out
+                    % The corner is too tight to fit an inscribed arc. Try a bounded-curvature sweep instead.
+                    curve_ll = obj.overshootTurn(p_prev_m, d_in, p_next_m, d_out, arc_step_m);
+                    if isempty(curve_ll)
+                        continue;
+                    end
+                    nc = size(curve_ll, 1);
+                    curve_depths = zeros(nc, 1);
+                    for s = 1:nc
+                        curve_depths(s) = obj.lookupDepth(curve_ll(s, :));
+                    end
+                    new_points = [new_points(1:corner_idx-1, :); curve_ll; new_points(corner_idx+1:end, :)];
+                    new_depths = [new_depths(1:corner_idx-1);    curve_depths; new_depths(corner_idx+1:end)];
+                    continue;
                 end
 
                 p_in_t_m  = p_corner_m - T * d_in;
@@ -1169,8 +1520,8 @@ end
 
                 % Reject the arc if any sample leaves the depare
                 % polygon and keep the original corner instead.
-                if ~isempty(obj.depare_polyshape.Vertices) && ...
-                        ~all(isinterior(obj.depare_polyshape, arc_samples_lonlat(:, 1), arc_samples_lonlat(:, 2)))
+               if ~isempty(obj.depare_bbox_mat) && ...
+                        ~all(obj.isInDepare(arc_samples_lonlat(:, 1), arc_samples_lonlat(:, 2)))
                     continue;
                 end
 
@@ -1188,38 +1539,335 @@ end
         end
 
         function obj = auditPathClearance(obj)
-            % This function audits the bank clearance of each waypoint in the
-            % planned path and issues a warning if any waypoint has clearance
-            % below the threshold (vessel_beam/2 + safety_margin_m).
             n = size(obj.path_points, 1);
             if n == 0
                 obj.path_clearances = zeros(0, 1);
                 return;
             end
-            clearances = zeros(n, 1);
-            for k = 1:n
-                clearances(k) = obj.bank_clearance(obj.path_points(k, :));
+            if isempty(obj.bank_seg_starts_m)
+                obj.path_clearances = inf(n, 1);
+                return;
             end
-            obj.path_clearances = clearances;
 
+            obj.path_clearances = obj.clearanceAtPoints(obj.path_points);
             threshold = obj.vessel_beam / 2 + obj.safety_margin_m;
-            [min_c, idx] = min(clearances);
+
+            % Audit the path by sampling along each leg at 5 m spacing, and warn if any sample falls below the threshold.
+            [dense_pts, dense_leg] = obj.sampleAlongLegs(5);
+            dense_c = obj.clearanceAtPoints(dense_pts);
+            [min_c, di] = min(dense_c);
             if min_c < threshold
                 warning('maps:planner:bankClearance', ...
-                    ['Planned path waypoint %d has bank clearance %.2f m, ' ...
+                    ['Planned path has bank clearance %.2f m on leg %d of %d, ' ...
                      'below threshold %.2f m (vessel_beam/2 + safety_margin_m). ' ...
                      'Position [lon lat] = [%.6f %.6f].'], ...
-                    idx, min_c, threshold, ...
-                    obj.path_points(idx, 1), obj.path_points(idx, 2));
+                    min_c, dense_leg(di), max(1, n - 1), threshold, ...
+                    dense_pts(di, 1), dense_pts(di, 2));
+            end
+        end
+
+        function [pts, leg] = sampleAlongLegs(obj, step_m)
+            % Points along every leg at roughly step_m spacing, plus the leg
+            % index each sample came from. 
+            P = obj.path_points;
+            n = size(P, 1);
+            if n < 2
+                pts = P;
+                leg = ones(n, 1);
+                return;
+            end
+            Pm = (P - obj.bank_anchor_lonlat) .* obj.bank_m_per_deg;
+            L = vecnorm(diff(Pm, 1, 1), 2, 2);
+            max_samples = 50;
+            ptCells = cell(n - 1, 1);
+            legCells = cell(n - 1, 1);
+            for k = 1:n-1
+                ns = max(2, min(max_samples, ceil(L(k) / step_m) + 1));
+                t = linspace(0, 1, ns).';
+                ptCells{k} = P(k, :) + t .* (P(k+1, :) - P(k, :));
+                legCells{k} = repmat(k, ns, 1);
+            end
+            pts = vertcat(ptCells{:});
+            leg = vertcat(legCells{:});
+        end
+
+        function clearances = clearanceAtPoints(obj, pts)
+            % Distance from each point to the nearest bank segment, via the
+            % precomputed spatial grid. 
+            m = size(pts, 1);
+            clearances = inf(m, 1);
+            if isempty(obj.bank_seg_starts_m) || m == 0
+                return;
+            end
+
+            starts_m = obj.bank_seg_starts_m;
+            sv = obj.bank_seg_v;
+            sl = obj.bank_seg_lsq;
+            anchor = obj.bank_anchor_lonlat;
+            m_deg = obj.bank_m_per_deg;
+            g_cs = obj.bank_grid_cell_size;
+            g_origin = obj.bank_grid_origin;
+            g_dims = obj.bank_grid_dims;
+            grid = obj.bank_grid;
+            sr = 3;
+
+            for k = 1:m
+                p_m = (pts(k, :) - anchor) .* m_deg;
+                cx = floor((p_m(1) - g_origin(1)) / g_cs) + 1;
+                cy = floor((p_m(2) - g_origin(2)) / g_cs) + 1;
+                cx_lo = max(1, cx-sr); cx_hi = min(g_dims(1), cx+sr);
+                cy_lo = max(1, cy-sr); cy_hi = min(g_dims(2), cy+sr);
+                sub = grid(cx_lo:cx_hi, cy_lo:cy_hi);
+                idx = [sub{:}];
+                if isempty(idx)
+                    continue;
+                end
+                w = p_m - starts_m(idx, :);
+                t = sum(w .* sv(idx, :), 2) ./ sl(idx);
+                t = max(0, min(1, t));
+                proj = starts_m(idx, :) + t .* sv(idx, :);
+                clearances(k) = min(vecnorm(p_m - proj, 2, 2));
+            end
+        end
+
+        function tf = leg_is_navigable(obj, p, q)
+            % True if the straight leg p->q lies inside the water polygon.
+            verts = obj.nav_polygon;
+            if isempty(verts); verts = obj.polygon; end
+            if isempty(verts); tf = true; return; end
+            % Sample the leg at three points: start, midpoint, end. If any of those
+            % are outside the water polygon, the leg is not navigable. If all three
+            % are inside, sample more finely to be sure.    
+            t3 = [0; 0.5; 1];
+            leg3 = p + t3 .* (q - p);
+            if ~all(inpolygon(leg3(:,1), leg3(:,2), verts(:,1), verts(:,2)))
+                tf = false;
+                return;
+            end
+            t = linspace(0, 1, 9).';
+            leg = p + t .* (q - p);
+            tf = all(inpolygon(leg(:,1), leg(:,2), verts(:,1), verts(:,2)));
+        end
+
+        function idx = pick_navigable_node(obj, p, cand)
+            % Pick the first candidate node whose straight leg from p lies inside
+            % the water polygon. If none, return the first candidate.
+            idx = cand(1);
+            verts = obj.nav_polygon;
+            if isempty(verts); verts = obj.polygon; end
+            if isempty(verts); return; end
+            t = linspace(0, 1, 15).';
+            for c = cand(:).'
+                q = obj.all_points(c, :);
+                leg = p + t .* (q - p);
+                if all(inpolygon(leg(:,1), leg(:,2), verts(:,1), verts(:,2)))
+                    idx = c;
+                    return;
+                end
             end
         end
 
         function in_polygon = is_point_inside_polygon(obj, given_point)
-            in_polygon = isinterior(polyshape(obj.polygon), given_point(1), given_point(2));
+            % Check if a given point is inside the polygon defined by obj.polygon 
+            verts = obj.polygon;
+            in_polygon = inpolygon(given_point(1), given_point(2), verts(:,1), verts(:,2));
         end
 
         function in_polygon_land = is_point_inside_polygon_land(obj, given_point)
-            in_polygon_land = isinterior(polyshape(obj.polygon_land), given_point(1), given_point(2));
+            verts_land = obj.polygon_land;
+            in_polygon_land = inpolygon(given_point(1), given_point(2), verts_land(:,1), verts_land(:,2));
         end
+    end
+end
+
+function Vd = decimate_rings(V, stride)
+% This function decimates a set of rings (with NaN separators) by keeping every stride-th point, but always keeping the first and last point of each ring.
+    Vd = V;
+    if isempty(V) || stride <= 1; return; end
+    brk = [0; find(any(isnan(V), 2)); size(V, 1) + 1];
+    chunks = {};
+    for L = 1:numel(brk) - 1
+        ring = V(brk(L) + 1 : brk(L + 1) - 1, :);
+        if size(ring, 1) < 4; continue; end
+        keep = unique([1:stride:size(ring, 1), size(ring, 1)]);
+        if numel(keep) < 4; keep = 1:size(ring, 1); end
+        chunks{end + 1} = [ring(keep, :); NaN, NaN]; 
+    end
+    if ~isempty(chunks); Vd = vertcat(chunks{:}); end
+end
+
+function [r, root] = local_uf_find(root, x)
+% Union-find root with path compression.
+    r = x;
+    while root(r) ~= r
+        r = root(r);
+    end
+    while root(x) ~= r
+        nxt = root(x);
+        root(x) = r;
+        x = nxt;
+    end
+end
+
+function [f, stamp] = local_graph_cache_file(pm, params)
+% Cache path and version stamp for a built planner graph. f is '' if the
+% cache folder cannot be used, in which case caching is silently skipped.
+    f = '';
+    stamp = '';
+    try
+        here = fileparts(mfilename('fullpath'));
+        d = fullfile(here, '.plannercache');
+        if ~isfolder(d); mkdir(d); end
+        me = dir([mfilename('fullpath') '.m']);
+        stamp = sprintf('v%d:%.6f', me.bytes, me.datenum);
+        key = [stamp '#' sprintf('%.17g,', params) '#' local_pm_digest(pm)];
+        f = fullfile(d, sprintf('graph_%s.mat', local_key_hash(key)));
+    catch
+        f = '';
+        stamp = '';
+    end
+end
+
+function local_prune_stale_graphs(folder, keepFile, stamp)
+% This function deletes any cached planner graph files in the given folder 
+% that do not match the provided stamp, except for the file specified by keepFile.
+% It is used to clean up old cache files that are no longer relevant.
+    if isempty(folder) || isempty(stamp); return; end
+    d = dir(fullfile(folder, 'graph_*.mat'));
+    for i = 1:numel(d)
+        f = fullfile(folder, d(i).name);
+        if strcmp(f, keepFile)
+            continue
+        end
+        try
+            vars = whos('-file', f);
+            if any(strcmp({vars.name}, 'cacheStamp'))
+                S = load(f, 'cacheStamp');
+                if strcmp(S.cacheStamp, stamp)
+                    continue
+                end
+            end
+            delete(f);
+            fprintf('Planner graph cache: pruned unreachable %s%s', d(i).name, newline);
+        catch
+            % Locked, read-only or unreadable: leave it alone.
+        end
+    end
+end
+
+function s = local_pm_digest(pm)
+% This function computes a digest string for the polygon map (pm) structure, which includes
+% the name, number of points, lines, polygons, and other relevant information for each polygon in the map.
+% The digest is used to uniquely identify the state of the polygon map for caching purposes.
+    parts = cell(1, numel(pm));
+    for i = 1:numel(pm)
+        P = pm(i).polygons;
+        if isa(P, 'polyshape') && ~isempty(P.Vertices)
+            pv = [P.NumRegions, P.NumHoles, size(P.Vertices, 1), area(P)];
+        else
+            pv = [0, 0, 0, 0];
+        end
+        sp = size(pm(i).points); sl = size(pm(i).lines);
+        parts{i} = sprintf('%s|%d,%d|%d,%d|%d,%d,%d,%.17g|%d;', ...
+            char(string(pm(i).name)), sp(1), sp(2), sl(1), sl(2), ...
+            pv(1), pv(2), pv(3), pv(4), numel(pm(i).info));
+    end
+    s = strjoin(parts, '');
+end
+
+function h = local_key_hash(s)
+% djb2 over the key string, in double arithmetic (uint32 saturates in MATLAB).
+    x = 5381;
+    for k = 1:numel(s)
+        x = mod(x * 33 + double(s(k)), 4294967296);
+    end
+    h = lower(dec2hex(x, 8));
+end
+
+function [pts, Ltot, ok] = local_dubins(q0, q1, rho, step)
+% Shortest bounded-curvature path from pose q0 = [x y theta] to q1 with minimum
+% turning radius rho, sampled every ~step metres. 
+    dx = q1(1) - q0(1); dy = q1(2) - q0(2);
+    d = hypot(dx, dy) / rho;
+    th = atan2(dy, dx);
+    a = mod(q0(3) - th, 2*pi); b = mod(q1(3) - th, 2*pi);
+    ca = cos(a); sa = sin(a); cb = cos(b); sb = sin(b); cab = cos(a - b);
+    best = inf; bseg = []; btype = '';
+    tmp = 2 + d^2 - 2*cab + 2*d*(sa - sb);                       % LSL
+    if tmp >= 0
+        t1 = atan2(cb - ca, d + sa - sb);
+        s = [mod(-a + t1, 2*pi), sqrt(tmp), mod(b - t1, 2*pi)];
+        if sum(s) < best, best = sum(s); bseg = s; btype = 'LSL'; end
+    end
+    tmp = 2 + d^2 - 2*cab + 2*d*(sb - sa);                       % RSR
+    if tmp >= 0
+        t1 = atan2(ca - cb, d - sa + sb);
+        s = [mod(a - t1, 2*pi), sqrt(tmp), mod(-b + t1, 2*pi)];
+        if sum(s) < best, best = sum(s); bseg = s; btype = 'RSR'; end
+    end
+    tmp = -2 + d^2 + 2*cab + 2*d*(sa + sb);                      % LSR
+    if tmp >= 0
+        p = sqrt(tmp);
+        t2 = atan2(-ca - cb, d + sa + sb) - atan2(-2, p);
+        s = [mod(-a + t2, 2*pi), p, mod(-mod(b, 2*pi) + t2, 2*pi)];
+        if sum(s) < best, best = sum(s); bseg = s; btype = 'LSR'; end
+    end
+    tmp = d^2 - 2 + 2*cab - 2*d*(sa + sb);                       % RSL
+    if tmp >= 0
+        p = sqrt(tmp);
+        t2 = atan2(ca + cb, d - sa - sb) - atan2(2, p);
+        s = [mod(a - t2, 2*pi), p, mod(b - t2, 2*pi)];
+        if sum(s) < best, best = sum(s); bseg = s; btype = 'RSL'; end
+    end
+    tmp = (6 - d^2 + 2*cab + 2*d*(sa - sb)) / 8;                 % RLR
+    if abs(tmp) <= 1
+        p = mod(2*pi - acos(tmp), 2*pi);
+        tt = mod(a - atan2(ca - cb, d - sa + sb) + p/2, 2*pi);
+        s = [tt, p, mod(a - b - tt + p, 2*pi)];
+        if sum(s) < best, best = sum(s); bseg = s; btype = 'RLR'; end
+    end
+    tmp = (6 - d^2 + 2*cab + 2*d*(sb - sa)) / 8;                 % LRL
+    if abs(tmp) <= 1
+        p = mod(2*pi - acos(tmp), 2*pi);
+        tt = mod(-a + atan2(-ca + cb, d + sa - sb) + p/2, 2*pi);
+        s = [tt, p, mod(mod(b, 2*pi) - a - tt + p, 2*pi)];
+        if sum(s) < best, best = sum(s); bseg = s; btype = 'LRL'; end
+    end
+    ok = isfinite(best);
+    if ~ok
+        pts = []; Ltot = inf;
+        return;
+    end
+    Ltot = best * rho;
+    n = max(3, ceil(Ltot / step) + 1);
+    ss = linspace(0, best, n);
+    pts = zeros(n, 3);
+    for i = 1:n
+        pts(i, :) = local_dubins_point(q0, bseg, btype, rho, ss(i));
+    end
+end
+
+function q = local_dubins_point(q0, seg, type, rho, s)
+% Pose after normalised arc length s along a Dubins word.
+    q = [0, 0, q0(3)];
+    remaining = s;
+    for k = 1:3
+        if remaining <= 0, break; end
+        take = min(remaining, seg(k));
+        q = local_dubins_move(q, type(k), take);
+        remaining = remaining - take;
+    end
+    q(1:2) = q(1:2) * rho + q0(1:2);
+end
+
+function q = local_dubins_move(q, c, len)
+    th = q(3);
+    switch c
+        case 'L'
+            q = [q(1) + sin(th + len) - sin(th), q(2) - cos(th + len) + cos(th), th + len];
+        case 'R'
+            q = [q(1) - sin(th - len) + sin(th), q(2) + cos(th - len) - cos(th), th - len];
+        otherwise
+            q = [q(1) + len * cos(th), q(2) + len * sin(th), th];
     end
 end

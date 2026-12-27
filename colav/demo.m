@@ -21,7 +21,9 @@ los = LOSguidance();
 
 % Initialize SBMPC only for the own-ship. Target vessel does not run any
 % collision avoidance algorithm.
-colav = sbmpc(10, Tp);
+colav = sbmpc(10, Tp, 'D_CLOSE_', 20, 'D_SAFE_', 5);
+% The scenarios are drawn for small 5 m x 1 m boats instead of the default barge
+colav.hull_half = [2.5, 0.5];
 
 SCENARIO = 'HO';
 switch SCENARIO
@@ -41,7 +43,7 @@ switch SCENARIO
         % State of own ship w.r.t inertial coordinate frame state_x=[u, v, r, x, y, psi]
         state_os = [0, 0, 0, 10, 10, deg2rad(45)];
         % State of target ship w.r.t inertial coordinate frame state_x=[u, v, r, x, y, psi]
-        state_ts = [0, 0, 0, 120, 140, deg2rad(135)];
+        state_ts = [0, 0, 0, 120, 140, atan2(-130, -90)];
     case 'CR'
         % Predefined waypoints for own-ship: wp_pos =[x_1 y_1; x_2 y_2;...; x_n y_n]
         wp_pos_os = [10 10;
@@ -67,8 +69,12 @@ end
 state_new = zeros(1, 6);
 
 % Variables to hold previous SBMPC modifications for the guidance commands
-chi_m_last_os = 1;
-U_m_last_os = 0;
+chi_m_last_os = 0;
+U_m_last_os = 1;
+
+% Previous LOS course commands, used to limit the course rate
+chi_prev_os = state_os(6);
+chi_prev_ts = state_ts(6);
 
 % Start the loop for simulation
 for i=1:600
@@ -77,8 +83,10 @@ for i=1:600
     wp_idx_ts = los.find_active_wp_segment(wp_pos_ts, state_ts, wp_idx_ts);
 
     % Call LOS algorithm
-    [chi_os, U_os] = los.compute_LOSRef(wp_pos_os, wp_speed_os, state_os, wp_idx_os, 1);
-    [chi_ts, U_ts] = los.compute_LOSRef(wp_pos_ts, wp_speed_ts, state_ts, wp_idx_ts, 1);
+    [chi_os, U_os] = los.compute_LOSRef(wp_pos_os, wp_speed_os, state_os, wp_idx_os, 1, chi_prev_os);
+    chi_prev_os = chi_os;
+    [chi_ts, U_ts] = los.compute_LOSRef(wp_pos_ts, wp_speed_ts, state_ts, wp_idx_ts, 1, chi_prev_ts);
+    chi_prev_ts = chi_ts;
 
     % Modify course and speed of the own-ship using SBMPC collision
     % avoidance

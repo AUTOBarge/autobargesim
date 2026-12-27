@@ -107,10 +107,17 @@ classdef controlClass
 
             g_mpc = vertcat(g_mpc, X_mpc(:,1)-P_mpc(1:2));
 
+            heading_form = isfield(obj.mpc_params, 'w_r');
             for k_mpc = 1:N_mpc
-                obj_mpc = obj_mpc + ...
-                    (X_mpc(:,k_mpc) - P_mpc(3:4))'*Q*(X_mpc(:,k_mpc) - P_mpc(3:4)) + ...
-                    U_mpc(:,k_mpc)' * R * U_mpc(:,k_mpc);
+                if heading_form
+                    % Heading tracking with yaw-rate damping toward zero.
+                    obj_mpc = obj_mpc + obj.mpc_params.headingGain * (X_mpc(2,k_mpc) - P_mpc(4))^2 + ...
+                        obj.mpc_params.w_r * X_mpc(1,k_mpc)^2 + U_mpc(:,k_mpc)' * R * U_mpc(:,k_mpc);
+                else
+                    obj_mpc = obj_mpc + ...
+                        (X_mpc(:,k_mpc) - P_mpc(3:4))'*Q*(X_mpc(:,k_mpc) - P_mpc(3:4)) + ...
+                        U_mpc(:,k_mpc)' * R * U_mpc(:,k_mpc);
+                end
 
                 st_next = X_mpc(: , k_mpc+1);
                 f_val = f_dy_l(X_mpc(:,k_mpc), U_mpc(:,k_mpc));
